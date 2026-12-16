@@ -19,8 +19,9 @@ from hebb.models.graph import (
 if TYPE_CHECKING:
     from hebb.storage.base import MemoryStore
 
-# Split a query into lowercase word tokens for per-token tag matching.
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+# Split a query into lowercase ASCII word tokens or 2+ char CJK sequences for tag matching.
+_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,}")
+_CJK_STOP_RE = re.compile(r"[的了在是和与及或对把被从到于中为有这那个吗呢啊着过]")
 
 
 class KnowledgeGraph:
@@ -254,7 +255,13 @@ class KnowledgeGraph:
         Returns:
             Matching tag nodes (deduplicated, in graph iteration order).
         """
-        query_tokens = _TOKEN_RE.findall(query.lower())
+        raw_tokens = _TOKEN_RE.findall(query.lower())
+        query_tokens: list[str] = []
+        for tok in raw_tokens:
+            if tok.isascii():
+                query_tokens.append(tok)
+            else:
+                query_tokens.extend(seg for seg in _CJK_STOP_RE.split(tok) if len(seg) >= 2)
         if not query_tokens:
             return []
 

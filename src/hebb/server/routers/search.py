@@ -2,15 +2,43 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+import time
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 
 from hebb.config.settings import Settings
+from hebb.embedding.base import EmbeddingProvider
 from hebb.models.memory import MemoryQuery, SearchResponse
 from hebb.retrieval.searcher import MemorySearcher
-from hebb.server.dependencies import get_memory_store, get_searcher, get_settings
+from hebb.server.dependencies import get_embedder, get_memory_store, get_searcher, get_settings
 from hebb.storage.base import MemoryStore
+from hebb.utils.audit_log import summarize_hits, write_audit_event
 
 router = APIRouter()
+
+
+class EmbedRequest(BaseModel):
+    texts: list[str] = Field(min_length=1, max_length=64)
+
+
+class EmbedResponse(BaseModel):
+    embeddings: list[list[float]]
+    dim: int
+
+
+@router.post("/embed", response_model=EmbedResponse)
+async def embed_texts(
+    req: EmbedRequest,
+    embedder: EmbeddingProvider = Depends(get_embedder),
+) -> EmbedResponse:
+    """Compute embeddings using the daemon's already-loaded embedding model."""
+    texts = [t for t in req.texts if t.strip()]
+    if not texts:
+        raise HTTPException(status_code=400, detail="texts must contain at least one non-empty string")
+    vectors = await embedder.embed_batch(texts)
+    dim = len(vectors[0]) if vectors else 0
+    return EmbedResponse(embeddings=vectors, dim=dim)
 
 
 @router.post("/search", response_model=SearchResponse)
@@ -40,7 +68,28 @@ async def search_memories(
         updates["min_score"] = settings.recall_min_score
     if updates:
         query = query.model_copy(update=updates)
+    t0 = time.perf_counter()
     response = await searcher.search(query)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    write_audit_event(
+        "api_search",
+        {
+            "query": query.query[:200],
+            "partition_ids": query.partition_ids,
+            "top_k": query.top_k,
+            "strict_recall": query.strict_recall,
+            "min_score": query.min_score,
+            "weights": {
+                "recency": query.weight_recency,
+                "importance": query.weight_importance,
+                "relevance": query.weight_relevance,
+            },
+            "elapsed_ms": elapsed_ms,
+            "hit_count": len(response.results),
+            "hits": summarize_hits(response.results, limit=5),
+        },
+    )
 
     # Retrieval-induced strengthening: bump access for the memories we just
     # surfaced so the forgetting TTL / recency ranking treat them as alive

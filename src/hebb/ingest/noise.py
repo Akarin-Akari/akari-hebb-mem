@@ -87,11 +87,19 @@ _GREETINGS: frozenset[str] = frozenset(
         "ok",
         "okay",
         "got it",
-        # Chinese acknowledgements
+        "go",
+        "continue",
+        "next",
+        # Chinese acknowledgements & continuation commands
         "好",
         "好的",
         "嗯",
         "嗯嗯",
+        "行",
+        "可以",
+        "没问题",
+        "继续",
+        "下一步",
         "谢谢",
         "收到",
     }

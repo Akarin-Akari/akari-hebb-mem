@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from typing import Any
 
@@ -25,11 +26,12 @@ _TOP_K_RETURN = 10
 # so a pathological session can never trigger an unbounded fetch loop.
 _TOP_K_FETCH_MAX = 100
 _PROMPT_MIN_LEN = 4
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _SESSION_START_QUERY = "recent context and user preferences"
 
 
 def _is_recall_worthy(prompt: str) -> bool:
-    """Activation judgment for the UserPromptSubmit recall hook.
+    """Activation judgment for the UserPromptSubmit / PreInvocation recall hook.
 
     This is deliberately distinct from the storage judgment in
     ``transcript._is_storable_user_text``: the two hooks ask different
@@ -38,10 +40,17 @@ def _is_recall_worthy(prompt: str) -> bool:
     not a pure greeting / acknowledgement. Those greetings are still kept
     by the storage path as collected feedback; here they simply earn no
     recall.
+
+    Any prompt containing at least one CJK character (that is not a pure
+    greeting/continuation word) is eligible for recall, because a single
+    Chinese word or name ("乐宜收") already carries high semantic density.
+    Pure ASCII/English prompts still require ``_PROMPT_MIN_LEN`` characters.
     """
-    if len(prompt) < _PROMPT_MIN_LEN:
+    if not prompt or is_greeting_only(prompt):
         return False
-    return not is_greeting_only(prompt)
+    if _CJK_CHAR_RE.search(prompt):
+        return True
+    return len(prompt) >= _PROMPT_MIN_LEN
 
 
 def handle() -> None:

@@ -131,7 +131,24 @@ class TestCleanUserInput:
 class TestIsGreetingOnly:
     @pytest.mark.parametrize(
         "msg",
-        ["hi", "Hello", "thanks!", "thank you.", "你好", "好的", "嗯嗯", "晚安", "ok", "Got it"],
+        [
+            "hi",
+            "Hello",
+            "thanks!",
+            "thank you.",
+            "你好",
+            "好的",
+            "嗯嗯",
+            "晚安",
+            "ok",
+            "Got it",
+            "继续",
+            "行",
+            "下一步",
+            "go",
+            "continue",
+            "next",
+        ],
     )
     def test_recognises_pure_greeting(self, msg: str):
         assert is_greeting_only(msg) is True
@@ -149,6 +166,20 @@ class TestIsGreetingOnly:
     )
     def test_rejects_non_pure_greeting(self, msg: str):
         assert is_greeting_only(msg) is False
+
+
+class TestIsRecallWorthy:
+    @pytest.mark.parametrize("prompt", ["谁", "乐宜收", "乐宜收是什么", "继续排查问题", "fix bug"])
+    def test_allows_cjk_and_long_ascii(self, prompt: str):
+        from hebb.integrations.claude_code.recall import _is_recall_worthy
+
+        assert _is_recall_worthy(prompt) is True
+
+    @pytest.mark.parametrize("prompt", ["", "ls", "ok", "行", "继续", "继续。", "go", "你好"])
+    def test_skips_greetings_and_short_ascii(self, prompt: str):
+        from hebb.integrations.claude_code.recall import _is_recall_worthy
+
+        assert _is_recall_worthy(prompt) is False
 
 
 class TestInstallHook:

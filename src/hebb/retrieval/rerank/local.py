@@ -58,12 +58,19 @@ class LocalReranker:
         from sentence_transformers import CrossEncoder
         from torch.nn import Sigmoid
 
+        from hebb.utils.device import mps_model_kwargs
+
+        model_kwargs = mps_model_kwargs()
         try:
             # No explicit max_length: CrossEncoder truncates long (query,
             # content) pairs to the tokenizer's model_max_length, which is the
             # model's own context window (512 for bge-reranker-base). Setting it
             # by hand only risks exceeding the model's position-embedding cap.
-            self._model = CrossEncoder(model_name)
+            self._model = (
+                CrossEncoder(model_name, model_kwargs=model_kwargs)
+                if model_kwargs
+                else CrossEncoder(model_name)
+            )
         finally:
             # Always restore the caller's original offline setting,
             # regardless of which path we took above.
@@ -72,6 +79,14 @@ class LocalReranker:
             else:
                 os.environ["HF_HUB_OFFLINE"] = old_offline
 
+        # Cap very large model context windows (e.g. bge-reranker-v2-m3's 8192)
+        # unless overridden via HEBB_RERANK_MAX_LENGTH, so O(L^2) attention does
+        # not exhaust memory on MPS/CPU when reranking long memories.
+        max_length_cap = int(os.environ.get("HEBB_RERANK_MAX_LENGTH", "512"))
+        current_max = self._model.max_length
+        if max_length_cap > 0 and (current_max is None or current_max > max_length_cap):
+            self._model.max_length = max_length_cap
+
         # Cross-encoders emit raw logits on an arbitrary scale. Apply sigmoid
         # so scores land in [0, 1] — consistent with the no-rerank composite,
         # so a single min_score / threshold scale works in both modes. Sigmoid
@@ -79,19 +94,36 @@ class LocalReranker:
         self._activation = Sigmoid()
         self._model_name = model_name
         self._top_n = top_n
-        logger.info("Reranker ready: %s (top_n=%d, max_length=%s)", model_name, top_n, self._model.max_length)
+        self._batch_size = int(os.environ.get("HEBB_RERANK_BATCH_SIZE", "4"))
+        logger.info(
+            "Reranker ready: %s (top_n=%d, max_length=%s, batch_size=%d)",
+            model_name,
+            top_n,
+            self._model.max_length,
+            self._batch_size,
+        )
 
     @property
     def top_n(self) -> int:
         return self._top_n
+
+    def _predict_sync(self, pairs: list[list[str]]) -> list[float]:
+        from hebb.utils.device import release_mps_cache
+
+        try:
+            result = self._model.predict(
+                pairs,
+                batch_size=self._batch_size,
+                activation_fn=self._activation,
+                convert_to_numpy=True,
+            )
+            return cast("list[float]", result.tolist())
+        finally:
+            release_mps_cache()
 
     async def score(self, query: str, candidates: list[str]) -> list[float]:
         if not candidates:
             return []
         pairs = [[query, c] for c in candidates]
         loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            None,
-            partial(self._model.predict, pairs, activation_fn=self._activation, convert_to_numpy=True),
-        )
-        return cast("list[float]", result.tolist())
+        return await loop.run_in_executor(None, partial(self._predict_sync, pairs))

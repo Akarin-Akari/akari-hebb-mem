@@ -51,6 +51,11 @@ def _ensure_service_running() -> None:
     ensure_service_running()
 
 
+def _http_client(timeout: float = 60.0) -> httpx.AsyncClient:
+    """Create an AsyncClient with an explicit timeout (default httpx 5s is too short for local rerank)."""
+    return httpx.AsyncClient(timeout=timeout)
+
+
 @mcp.tool()
 async def write_memory(
     content: str,
@@ -72,7 +77,7 @@ async def write_memory(
     project = detect_project_name()
     if project and project not in merged_tags:
         merged_tags.append(project)
-    async with httpx.AsyncClient() as client:
+    async with _http_client(timeout=60.0) as client:
         resp = await client.post(
             f"{_base_url()}/api/v1/memories",
             json={
@@ -105,7 +110,7 @@ async def search_memory(
 
     query = sanitize_query(query)
 
-    async with httpx.AsyncClient() as client:
+    async with _http_client(timeout=60.0) as client:
         resp = await client.post(
             f"{_base_url()}/api/v1/search",
             json={"query": query, "top_k": top_k, "strict_recall": True},
