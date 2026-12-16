@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable
 from datetime import datetime, timezone
 
@@ -251,60 +252,37 @@ class MemorySearcher:
         scored.sort(key=lambda rs: rs[0], reverse=True)
         results: list[MemorySearchResult] = [r for _, r in scored]
 
+        # Apply strict-recall relevance floor BEFORE cross-encoder reranking.
+        # Both pool and tail live on the same calibrated [0, 1] scale here,
+        # preventing conservative cross-encoder sigmoids (e.g. bge-reranker-v2-m3
+        # on multi-term Chinese queries) from dropping the true top-30 hits
+        # while letting un-reranked tail items slip through. Also require a
+        # minimum pure relevance floor so high importance/recency alone cannot
+        # pass completely unrelated queries.
+        if query.min_score > 0.0:
+            rel_floor = query.min_score * 0.5
+            results = [
+                r for r in results if r.score >= query.min_score and r.relevance_score >= rel_floor
+            ]
+
         # === Phase 1.6: cross-encoder rerank (optional) ===
-        # Re-score the top-N composite candidates with a cross-encoder
-        # that reads (query, content) jointly. Cross-attention catches
-        # semantic matches that vector + lexical can't (e.g. "upgrade
-        # camera flash" ↔ "suggest accessories"). Skipped entirely when
-        # self.reranker is None — that branch is indistinguishable from
-        # the pre-rerank code path.
-        # Track how many leading results carry a *rerank* score vs a *composite*
-        # score: ``score`` is on two different [0, 1] scales after rerank (the
-        # cross-encoder sigmoid for the reranked pool, the calibrated composite
-        # for the un-reranked tail), so the strict floor below must be applied
-        # per-scale, not uniformly.
-        reranked_count = 0
         if self.reranker is not None and results:
             pool = results[: self.reranker.top_n]
             tail = results[self.reranker.top_n :]
             rerank_scores = await self.reranker.score(query.query, [r.memory.content for r in pool])
-            for r, s in zip(pool, rerank_scores, strict=False):
-                r.score = float(s)
-                r.relevance_score = float(s)
+            log_norm = math.log1p(40.0)
+            for r, raw_s in zip(pool, rerank_scores, strict=False):
+                raw_val = max(0.0, float(raw_s))
+                pre_score = r.score
+                rerank_signal = min(1.0, math.log1p(raw_val * 40.0) / log_norm)
+                # Keep the raw cross-encoder sigmoid on relevance_score so downstream
+                # callers (e.g. hooks) can enforce an absolute relevance threshold.
+                r.relevance_score = raw_val
+                r.score = min(1.0, 0.65 * rerank_signal + 0.35 * pre_score)
             pool.sort(key=lambda r: r.score, reverse=True)
             results = pool + tail
-            reranked_count = len(pool)
 
-        # Relevance floor: drop anything below min_score. Used by strict recall
-        # surfaces (hook, MCP); 0.0 (console default) is a no-op. The floor must
-        # be applied on ONE consistent scale per result. WITHOUT rerank every
-        # ``score`` is the calibrated composite, so a single floor is correct.
-        # WITH rerank the leading ``reranked_count`` entries carry the
-        # cross-encoder sigmoid (a different distribution — bge is conservative on
-        # short text, so genuinely relevant terse memories sit well below a 0.8
-        # *composite* floor); applying the composite floor to them empties strict
-        # recall on the two production surfaces. So translate the floor to the
-        # rerank scale for the pool and keep the composite floor for the tail.
-        if query.min_score > 0.0:
-            rerank_floor = query.min_score * _RERANK_FLOOR_RATIO
-            kept: list[MemorySearchResult] = []
-            for i, r in enumerate(results):
-                floor = rerank_floor if i < reranked_count else query.min_score
-                if r.score >= floor:
-                    kept.append(r)
-            results = kept
-
-        # Final ordering. When the cross-encoder reranker ran, ``score`` is its
-        # joint (query, content) relevance — a strong ranker — so order by it.
-        # WITHOUT rerank, ``score`` is the calibrated lexical/semantic relevance,
-        # which is a good *value* (for the min_score floor) but a worse *ranker*
-        # than the recall-tuned RRF+blend rank: re-sorting by it measurably
-        # hurts top-1 (it overrides the keyword channel's blend-improved rank).
-        # So keep the RRF rank order when not reranking — basic retrieval
-        # quality first, monotonic-display-vs-score second.
         top_results = results[: query.top_k]
-        if self.reranker is not None:
-            top_results.sort(key=lambda r: r.score, reverse=True)
         top_ids = {r.memory.id for r in top_results}
 
         # === Phase 2a: Turn-window expansion ===
@@ -528,14 +506,29 @@ class MemorySearcher:
         if not matched_tags:
             return []
 
-        # Collect memory_ids from matched tags + their 1-hop neighbors
-        memory_ids: set[str] = set()
+        # Collect memory_ids with deterministic relevance scores:
+        # direct tag matches weigh strongly (discounted for overly broad tags),
+        # while 1-hop neighbors skip large hub tags (> 30 memories) so a single
+        # generic tag like "job-search" does not flood the candidate pool.
+        mem_scores: dict[str, float] = {}
         for tag in matched_tags:
-            memory_ids.update(tag.memory_ids)
-            # Expand 1 hop
+            tag_specificity = 1.0 / (1.0 + 0.05 * len(tag.memory_ids))
+            for mid in tag.memory_ids:
+                mem_scores[mid] = mem_scores.get(mid, 0.0) + tag_specificity
+
             neighbors = self.graph.query_neighbors(tag.id, depth=1)
             for neighbor_node in neighbors.nodes:
-                memory_ids.update(neighbor_node.memory_ids)
+                if neighbor_node.id == tag.id or len(neighbor_node.memory_ids) > 30:
+                    continue
+                neighbor_weight = 0.25 / (1.0 + 0.1 * len(neighbor_node.memory_ids))
+                for mid in neighbor_node.memory_ids:
+                    mem_scores[mid] = mem_scores.get(mid, 0.0) + neighbor_weight
+
+        if not mem_scores:
+            return []
+
+        ranked_mids = sorted(mem_scores.items(), key=lambda item: (-item[1], item[0]))
+        max_score = ranked_mids[0][1] or 1.0
 
         # The graph is partition-agnostic, so honour the query's partition scope
         # by filtering after fetch — same contract the vector/keyword channels
@@ -543,17 +536,15 @@ class MemorySearcher:
         # cross-partition memories into a partition-scoped search.
         partition_set = set(partition_ids) if partition_ids else None
 
-        # Fetch actual memories and assign relevance based on tag match strength
+        # Fetch actual memories in ranked order and assign normalized relevance
         results: list[tuple[Memory, float]] = []
-        for mid in list(memory_ids):
+        for mid, raw_score in ranked_mids:
             memory = await self.store.get(mid)
             if not memory:
                 continue
             if partition_set is not None and memory.partition_id not in partition_set:
                 continue
-            # Score: matched tags with high weight get higher relevance
-            max_weight = max((t.weight for t in matched_tags), default=1.0)
-            similarity = min(0.5 + 0.5 * (max_weight / max(max_weight, 5.0)), 0.9)
+            similarity = min(0.35 + 0.55 * (raw_score / max_score), 0.9)
             results.append((memory, similarity))
             if len(results) >= top_k:
                 break

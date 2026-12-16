@@ -14,7 +14,7 @@ import aiosqlite
 import numpy as np
 
 from hebb.models.memory import Memory, MemoryCreate, MemoryMetadata, MemoryUpdate
-from hebb.retrieval.fts_query import build_fts_query
+from hebb.retrieval.fts_query import build_fts_query, format_fts_term, tokenize_fts_text
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +144,7 @@ class SQLiteMemoryStore:
                 # carried so retrieval can filter by partition inside MATCH.
                 await self.db.execute(
                     "INSERT INTO memory_fts (memory_id, partition_id, content) VALUES (?, ?, ?)",
-                    (memory_id, data.partition_id, data.content),
+                    (memory_id, data.partition_id, tokenize_fts_text(data.content, data.tags)),
                 )
                 await self.db.commit()
             except BaseException:
@@ -231,12 +231,14 @@ class SQLiteMemoryStore:
                     f"UPDATE memories SET {', '.join(updates)} WHERE id = ?",
                     params,
                 )
-                # Sync FTS5 if content changed
-                if data.content is not None:
+                # Sync FTS5 if content or tags changed
+                if data.content is not None or data.tags is not None:
+                    new_content = data.content if data.content is not None else existing.content
+                    new_tags = data.tags if data.tags is not None else existing.tags
                     await self.db.execute("DELETE FROM memory_fts WHERE memory_id = ?", (memory_id,))
                     await self.db.execute(
                         "INSERT INTO memory_fts (memory_id, partition_id, content) VALUES (?, ?, ?)",
-                        (memory_id, existing.partition_id, data.content),
+                        (memory_id, existing.partition_id, tokenize_fts_text(new_content, new_tags)),
                     )
                 await self.db.commit()
             except BaseException:
@@ -437,20 +439,40 @@ class SQLiteMemoryStore:
         for term in terms:
             if term in freqs:
                 continue
-            safe = term.replace('"', "")
-            if not safe:
+            match_term = format_fts_term(term)
+            if not match_term:
                 freqs[term] = 0
                 continue
             try:
                 cursor = await self.db.execute(
                     f"SELECT count(*) FROM memory_fts WHERE memory_fts MATCH ?{part_clause}",
-                    (f'"{safe}"', *part_params),
+                    (match_term, *part_params),
                 )
                 row = await cursor.fetchone()
                 freqs[term] = int(row[0]) if row else 0
             except Exception:
                 freqs[term] = 0
         return freqs
+
+    async def rebuild_fts(self) -> int:
+        """Rebuild the FTS5 index from all rows in ``memories``."""
+        cursor = await self.db.execute("SELECT id, partition_id, content, tags FROM memories")
+        rows = await cursor.fetchall()
+        async with self._write_lock:
+            await self._begin()
+            try:
+                await self.db.execute("DELETE FROM memory_fts")
+                for row in rows:
+                    tags = json.loads(row["tags"]) if row["tags"] else []
+                    await self.db.execute(
+                        "INSERT INTO memory_fts (memory_id, partition_id, content) VALUES (?, ?, ?)",
+                        (row["id"], row["partition_id"], tokenize_fts_text(row["content"], tags)),
+                    )
+                await self.db.commit()
+            except BaseException:
+                await self.db.rollback()
+                raise
+        return len(rows)
 
     async def _get_many(self, memory_ids: _List[str]) -> dict[str, Memory]:
         """Batch fetch memories by id, preserving caller-side ordering.

@@ -153,11 +153,33 @@ _STOPWORDS: frozenset[str] = frozenset(
 )
 
 # Word characters: ASCII letters, digits, and any non-ASCII letter (CJK etc.).
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[À-￿]+")
-_CJK_RE = re.compile(r"[一-鿿぀-ヿ가-힯]")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u00c0-\uffff]+")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_CJK_CHAR_RE = re.compile(r"([\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af])")
+_CJK_STOP_RE = re.compile(r"[的了在是和与及或对把被从到于中为有这那个吗呢啊着过]")
 
 # Maximum terms we send to FTS5 — guards against huge LLM queries.
 _MAX_TERMS = 32
+
+
+def tokenize_fts_text(content: str, tags: list[str] | None = None) -> str:
+    """Space-separate CJK characters so FTS5 ``porter unicode61`` indexes per-character tokens."""
+    combined = f"{content}\n{' '.join(tags)}" if tags else content
+    if not _CJK_RE.search(combined):
+        return combined
+    spaced = _CJK_CHAR_RE.sub(r" \1 ", combined)
+    return re.sub(r"\s+", " ", spaced).strip()
+
+
+def format_fts_term(term: str) -> str:
+    """Format a query or DF probe term for the CJK-spaced FTS5 index."""
+    safe = term.replace('"', "").strip()
+    if not safe:
+        return ""
+    if _CJK_RE.search(safe) and len(safe) > 1:
+        spaced = re.sub(r"\s+", " ", _CJK_CHAR_RE.sub(r" \1 ", safe)).strip()
+        return f'"{spaced}"'
+    return f'"{safe}"' if not safe.isalnum() else safe
 
 # Small built-in synonym groups. These are the high-frequency vocabulary
 # bridges that survive across most conversational corpora (kid/child,
@@ -232,12 +254,15 @@ def build_fts_query(raw: str) -> str:
     expanded: list[str] = []
     for tok in tokens:
         if _CJK_RE.search(tok):
-            # Emit overlapping bigrams so unicode61 (which splits CJK per
-            # character) can still match meaningful sequences.
-            if len(tok) == 1:
-                expanded.append(tok)
-            else:
-                expanded.extend(tok[i : i + 2] for i in range(len(tok) - 1))
+            # Split around common CJK particles first so cross-particle noise
+            # bigrams (e.g. "置与", "与开") are never emitted.
+            for seg in _CJK_STOP_RE.split(tok):
+                if not seg:
+                    continue
+                if len(seg) == 1:
+                    expanded.append(seg)
+                else:
+                    expanded.extend(seg[i : i + 2] for i in range(len(seg) - 1))
         else:
             expanded.append(tok)
 
@@ -269,14 +294,14 @@ def build_fts_query(raw: str) -> str:
     for t in deduped:
         if t not in emitted:
             emitted.add(t)
-            expanded.append(t)
+            expanded.append(format_fts_term(t))
         group = _SYNONYM_INDEX.get(t)
         if group:
             for syn in group:
                 if syn not in emitted:
                     emitted.add(syn)
-                    expanded.append(syn)
+                    expanded.append(format_fts_term(syn))
         if len(expanded) >= _MAX_TERMS * 2:
             break
 
-    return " OR ".join(expanded)
+    return " OR ".join(t for t in expanded if t)

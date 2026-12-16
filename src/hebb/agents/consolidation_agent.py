@@ -125,7 +125,7 @@ class ConsolidationAgent:
                     ),
                 },
             ]
-            decision = await self.llm.complete_json(messages, temperature=0.3)
+            decision = await self.llm.complete_json(messages, temperature=0.05)
 
             target_partition = self._write_override or decision.get("target_partition", PartitionType.SEMANTIC.value)
             consolidated_content = decision.get("consolidated_content", memory.content)
@@ -337,7 +337,7 @@ class ConsolidationAgent:
                     ),
                 },
             ]
-            decision = await self.llm.complete_json(messages, temperature=0.3)
+            decision = await self.llm.complete_json(messages, temperature=0.05)
 
             output_memories = decision.get("memories", [])
             if not output_memories:
@@ -619,7 +619,7 @@ class ConsolidationAgent:
                     ),
                 },
             ]
-            decision = await self.llm.complete_json(messages, temperature=0.3)
+            decision = await self.llm.complete_json(messages, temperature=0.05)
 
             target_partition = self._write_override or decision.get("target_partition", PartitionType.SEMANTIC.value)
             consolidated_content = decision.get("consolidated_content", memory.content)

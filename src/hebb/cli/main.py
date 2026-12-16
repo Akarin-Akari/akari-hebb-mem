@@ -18,6 +18,7 @@ from hebb.cli.commands.service import service_cmd
 from hebb.cli.commands.setup import setup_cmd
 from hebb.cli.commands.status import status_cmd
 from hebb.cli.commands.upgrade import upgrade_cmd
+from hebb.integrations.antigravity.cli import antigravity
 from hebb.integrations.claude_code.cli import cc
 from hebb.integrations.codex.cli import codex
 
@@ -41,6 +42,7 @@ main.add_command(memory_cmd, "memory")
 main.add_command(doctor_cmd, "doctor")
 main.add_command(import_cmd)
 main.add_command(upgrade_cmd, "upgrade")
+main.add_command(antigravity)
 main.add_command(cc)
 main.add_command(codex)
 # Hidden internal entrypoint invoked by the OS service manager (launchd /

@@ -134,8 +134,11 @@ class LocalEmbedder:
         # mode at import time.
         from sentence_transformers import SentenceTransformer
 
+        from hebb.utils.device import mps_model_kwargs
+
+        model_kwargs = mps_model_kwargs()
         try:
-            self._model = SentenceTransformer(load_target)
+            self._model = SentenceTransformer(load_target, model_kwargs=model_kwargs) if model_kwargs else SentenceTransformer(load_target)
         finally:
             # Restore env for non-offline case is already done above;
             # for offline case, restore now.
