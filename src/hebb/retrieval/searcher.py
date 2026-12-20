@@ -7,9 +7,11 @@ import math
 from collections.abc import Callable
 from datetime import datetime, timezone
 
+from hebb.constants import ENGINEERING_PARTITIONS, PartitionType
 from hebb.embedding.base import EmbeddingProvider
 from hebb.graph.knowledge_graph import KnowledgeGraph
 from hebb.models.memory import Memory, MemoryQuery, MemorySearchResult, SearchResponse
+from hebb.retrieval.domains import allocate, is_engineering, recall_budget
 from hebb.retrieval.keyword_rank import blend_keyword_rank
 from hebb.retrieval.lexical_relevance import (
     build_lexical_query,
@@ -37,7 +39,7 @@ from hebb.storage.base import MemoryStore
 # near-flat decay.
 _RECENCY_DECAY_FACTOR = 0.693
 
-# Strict-recall floor lives on a MIXED scale after rerank: reranked pool entries
+# Explicit raw-score filtering lives on a MIXED scale after rerank: reranked pool entries
 # carry the cross-encoder *sigmoid* relevance while the tail keeps the calibrated
 # composite. The two are not comparable — a genuinely relevant short memory often
 # scores a bge sigmoid well below a 0.8 *composite* floor (the cross-encoder is
@@ -93,11 +95,56 @@ class MemorySearcher:
         # better rank) without depending on the cross-encoder reranker.
         self.keyword_blend_enabled = keyword_blend_enabled
 
+    async def _diverse_hits(self, hits: list[MemorySearchResult], limit: int) -> list[MemorySearchResult]:
+        """Keep the best representative per cluster without altering stored evidence."""
+        load_vectors = getattr(self.store, "normalized_vectors", None)
+        vectors = await load_vectors([r.memory.id for r in hits]) if load_vectors and len(hits) > 1 else {}
+        seen: set[str] = set()
+        selected: list[MemorySearchResult] = []
+        for hit in hits:
+            text = f"{is_engineering(hit.memory)}:" + " ".join(hit.memory.content.split())
+            if text in seen:
+                continue
+            vector = vectors.get(hit.memory.id)
+            if vector is not None and any(
+                other.memory.id in vectors
+                and other.memory.partition_id == hit.memory.partition_id
+                and vector @ vectors[other.memory.id] >= 0.87
+                for other in selected
+            ):
+                continue
+            seen.add(text)
+            selected.append(hit)
+            if len(selected) == limit:
+                break
+        return selected
+
     async def search(self, query: MemoryQuery) -> SearchResponse:
         # Sanitize LLM-generated queries (XML tags, tool artifacts, etc.)
         sanitized = sanitize_query(query.query)
         if sanitized != query.query:
             query = query.model_copy(update={"query": sanitized})
+
+        budget = recall_budget(query.query)
+        project = query.engineering_project if budget[2] else None
+        # Scope KNN and FTS before LIMIT. Keep a single embedding and reranking pass.
+        scopes = getattr(self.store, "recall_partitions", None)
+        available = await scopes() if scopes else None
+        groups: list[list[str]] = []
+        evidence: list[str] = []
+        if available:
+            requested = query.partition_ids or available
+            general = [p for p in requested if p not in ENGINEERING_PARTITIONS]
+            evidence = [p for p in requested if p in ENGINEERING_PARTITIONS and project]
+            if not general and not evidence:
+                return SearchResponse(results=[], related=[])
+            query = query.model_copy(update={"partition_ids": general or evidence})
+            if evidence:
+                groups = [g for g in (
+                    [p for p in general if p != PartitionType.PROCEDURAL],
+                    [p for p in general if p == PartitionType.PROCEDURAL],
+                    evidence,
+                ) if g]
 
         now = datetime.now(timezone.utc)
         # Overfetch generously so RRF has long ranked lists to merge across.
@@ -114,16 +161,28 @@ class MemorySearcher:
         async def _empty_ranked() -> list[tuple[Memory, float]]:
             return []
 
-        vec_task = (
-            self._vector_search(query.query, overfetch, query.partition_ids)
-            if self.vector_search_enabled
-            else _empty_ranked()
-        )
-        kw_task = (
-            self._keyword_search(query.query, overfetch, query.partition_ids)
-            if self.keyword_search_enabled
-            else _empty_ranked()
-        )
+        async def scoped(vector: bool) -> list[tuple[Memory, float]]:
+            if not groups:
+                search = self._vector_search if vector else self._keyword_search
+                return await search(query.query, overfetch, query.partition_ids)
+            embedding = await self.embedder.embed(query.query) if vector else []
+            if vector and not embedding:
+                return []
+            channels = []
+            for group in groups:
+                options = {"project": project} if group[0] in ENGINEERING_PARTITIONS else {}
+                if vector:
+                    hits = await self.store.search_by_vector(embedding, overfetch, group, **options)
+                else:
+                    hits = await self.store.search_by_keyword(query.query, overfetch, group, **options)
+                    if self.keyword_blend_enabled and len(hits) > 1:
+                        hits = blend_keyword_rank(query.query, hits)
+                channels.append(hits)
+            # Interleave ranks so no domain always starts behind another domain's entire list.
+            return [rows[i] for i in range(max(map(len, channels))) for rows in channels if i < len(rows)]
+
+        vec_task = scoped(True) if self.vector_search_enabled else _empty_ranked()
+        kw_task = scoped(False) if self.keyword_search_enabled else _empty_ranked()
         graph_task = (
             self._graph_search(query.query, overfetch, query.partition_ids)
             if self.graph_search_enabled
@@ -181,7 +240,19 @@ class MemorySearcher:
         #     comparable to the vector score (the "类比关系" the caller and the
         #     min_score floor need). This is the VALUE, not the order.
         scored: list[tuple[float, MemorySearchResult]] = []
+        def visible(memory: Memory) -> bool:
+            if not is_engineering(memory):
+                return True
+            return bool(
+                project
+                and project == getattr(memory.metadata, "engineering_project", None)
+                and memory.source == "engineering"
+                and memory.partition_id in evidence
+            )
+
         for memory, rrf_relevance in merged.values():
+            if not visible(memory):
+                continue
             if query.tags and not set(query.tags).intersection(memory.tags):
                 continue
 
@@ -268,6 +339,8 @@ class MemorySearcher:
         # === Phase 1.6: cross-encoder rerank (optional) ===
         if self.reranker is not None and results:
             pool = results[: self.reranker.top_n]
+            if query.strict_recall and groups and any(is_engineering(r.memory) for r in results):
+                pool = allocate(results, budget, self.reranker.top_n)
             tail = results[self.reranker.top_n :]
             rerank_scores = await self.reranker.score(query.query, [r.memory.content for r in pool])
             log_norm = math.log1p(40.0)
@@ -279,8 +352,28 @@ class MemorySearcher:
                 # callers (e.g. hooks) can enforce an absolute relevance threshold.
                 r.relevance_score = raw_val
                 r.score = min(1.0, 0.65 * rerank_signal + 0.35 * pre_score)
-            pool.sort(key=lambda r: r.score, reverse=True)
-            results = pool + tail
+            if query.strict_recall:
+                # Unscored tail entries cannot pass a post-rerank gate.
+                results = sorted(pool[:len(rerank_scores)], key=lambda r: r.score, reverse=True)
+            elif query.min_score:
+                # Explicit raw rerank queries use the sigmoid scale.
+                for r in pool:
+                    r.score = r.relevance_score
+                results = sorted(
+                    (r for r in pool if r.score >= query.min_score * _RERANK_FLOOR_RATIO),
+                    key=lambda r: r.score, reverse=True,
+                ) + tail
+            else:
+                results = sorted(pool, key=lambda r: r.score, reverse=True) + tail
+
+        if query.strict_recall:
+            qualified = [r for r in results if r.score >= query.final_min_score]
+            if groups and any(is_engineering(r.memory) for r in qualified):
+                # Hooks over-fetch 20-100 but inject at most ten. Apply quotas to the real window.
+                results = await self._diverse_hits(qualified, len(qualified))
+                results = allocate(results, budget, min(query.top_k, 10))
+            else:
+                results = await self._diverse_hits(qualified, query.top_k)
 
         top_results = results[: query.top_k]
         top_ids = {r.memory.id for r in top_results}
@@ -307,7 +400,8 @@ class MemorySearcher:
             graph_related = []
 
         related: list[Memory] = [*turn_neighbours, *graph_related]
-        return SearchResponse(results=top_results, related=related)
+        # Never add unranked tool evidence through adjacent turns or graph expansion.
+        return SearchResponse(results=top_results, related=[m for m in related if not is_engineering(m)])
 
     # ------------------------------------------------------------------
     # Turn-window expansion

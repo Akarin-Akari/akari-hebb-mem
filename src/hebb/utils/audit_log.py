@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +18,17 @@ _MAX_LOG_BYTES = 5 * 1024 * 1024
 _TITLE_PREVIEW_LEN = 80
 
 
-def audit_log_path() -> Path:
-    """Return the active workspace audit log file path (``<HEBB_HOME>/logs/search_audit.jsonl``)."""
-    return resolve_workspace() / "logs" / "search_audit.jsonl"
+def audit_log_path(home: Path | None = None) -> Path:
+    """Return the active workspace audit log file path (``<home>/logs/search_audit.jsonl``).
+
+    Args:
+        home: Optional workspace home directory. Defaults to :func:`resolve_workspace`.
+
+    Returns:
+        Path to ``search_audit.jsonl``.
+    """
+    base = Path(home) if home is not None else resolve_workspace()
+    return base / "logs" / "search_audit.jsonl"
 
 
 def summarize_hits(results: Sequence[Any], limit: int = 5) -> list[dict[str, Any]]:
@@ -55,10 +64,26 @@ def summarize_hits(results: Sequence[Any], limit: int = 5) -> list[dict[str, Any
     return out
 
 
-def write_audit_event(event: str, payload: dict[str, Any]) -> None:
-    """Append a single JSONL audit record; fails open so logging never disrupts requests."""
+def write_audit_event(
+    event: str,
+    payload: dict[str, Any],
+    *,
+    home: Path | None = None,
+) -> None:
+    """Append a single JSONL audit record; fails open so logging never disrupts callers.
+
+    Writes ``{"ts": <UTC ISO>, "event": event, "pid": <pid>, "payload": payload}``
+    to ``<home>/logs/search_audit.jsonl``. Rotates single-generation to
+    ``search_audit.jsonl.1`` when the active file exceeds 5 MiB.
+
+    Args:
+        event: Event name (e.g. ``search``, ``pre_invocation``, ``session_start``,
+            ``stop``, ``skipped_current_session_dominant``).
+        payload: Structured event payload dictionary.
+        home: Optional workspace home directory override.
+    """
     try:
-        path = audit_log_path()
+        path = audit_log_path(home=home)
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.is_file() and path.stat().st_size > _MAX_LOG_BYTES:
             rotated = path.with_suffix(".jsonl.1")
@@ -67,9 +92,10 @@ def write_audit_event(event: str, payload: dict[str, Any]) -> None:
             path.rename(rotated)
 
         record = {
-            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
             "event": event,
-            **payload,
+            "pid": os.getpid(),
+            "payload": payload,
         }
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")

@@ -10,6 +10,25 @@ from typing import cast
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_RERANK_MAX_LENGTH = 512
+_DEFAULT_RERANK_BATCH_SIZE = 4
+
+
+def _read_positive_int_env(name: str, default: int) -> int:
+    """Read a positive integer environment variable, falling back to ``default`` on invalid values."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.warning("Invalid %s=%r; falling back to %d", name, raw, default)
+        return default
+    if value <= 0:
+        logger.warning("Non-positive %s=%r; falling back to %d", name, raw, default)
+        return default
+    return value
+
 
 def _is_cross_encoder_cached(model_name: str) -> bool:
     """Best-effort check whether a CrossEncoder model is on disk already."""
@@ -58,9 +77,9 @@ class LocalReranker:
         from sentence_transformers import CrossEncoder
         from torch.nn import Sigmoid
 
-        from hebb.utils.device import mps_model_kwargs
+        from hebb.utils.device import device_model_kwargs
 
-        model_kwargs = mps_model_kwargs()
+        model_kwargs = device_model_kwargs()
         try:
             # No explicit max_length: CrossEncoder truncates long (query,
             # content) pairs to the tokenizer's model_max_length, which is the
@@ -81,8 +100,8 @@ class LocalReranker:
 
         # Cap very large model context windows (e.g. bge-reranker-v2-m3's 8192)
         # unless overridden via HEBB_RERANK_MAX_LENGTH, so O(L^2) attention does
-        # not exhaust memory on MPS/CPU when reranking long memories.
-        max_length_cap = int(os.environ.get("HEBB_RERANK_MAX_LENGTH", "512"))
+        # not exhaust memory on CUDA/MPS/CPU when reranking long memories.
+        max_length_cap = _read_positive_int_env("HEBB_RERANK_MAX_LENGTH", _DEFAULT_RERANK_MAX_LENGTH)
         current_max = self._model.max_length
         if max_length_cap > 0 and (current_max is None or current_max > max_length_cap):
             self._model.max_length = max_length_cap
@@ -94,7 +113,7 @@ class LocalReranker:
         self._activation = Sigmoid()
         self._model_name = model_name
         self._top_n = top_n
-        self._batch_size = int(os.environ.get("HEBB_RERANK_BATCH_SIZE", "4"))
+        self._batch_size = _read_positive_int_env("HEBB_RERANK_BATCH_SIZE", _DEFAULT_RERANK_BATCH_SIZE)
         logger.info(
             "Reranker ready: %s (top_n=%d, max_length=%s, batch_size=%d)",
             model_name,
@@ -108,7 +127,7 @@ class LocalReranker:
         return self._top_n
 
     def _predict_sync(self, pairs: list[list[str]]) -> list[float]:
-        from hebb.utils.device import release_mps_cache
+        from hebb.utils.device import release_device_cache
 
         try:
             result = self._model.predict(
@@ -119,7 +138,7 @@ class LocalReranker:
             )
             return cast("list[float]", result.tolist())
         finally:
-            release_mps_cache()
+            release_device_cache()
 
     async def score(self, query: str, candidates: list[str]) -> list[float]:
         if not candidates:

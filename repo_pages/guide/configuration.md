@@ -208,3 +208,20 @@ pipx install 'hebb-mind[pg]'    # or, inside a venv: pip install -U 'hebb-mind[p
 hebb config set storage_type postgresql
 hebb config set pg_url postgresql://user:pass@localhost/hebb
 ```
+
+## Local engineering memory
+
+New configurations default to denylist mode. Use SQLite and local embeddings. Set `observer_llm_model` and `observer_llm_base_url` for extraction, and `llm_model` and `llm_base_url` for consolidation. Both endpoints must serve OpenAI-compatible chat completions on loopback. Include the server’s path prefix, such as `/v1`. Restart the service after changing model settings.
+
+Stop hooks discover Git roots from tool targets without scanning the disk. Denied directories include nested repositories. Legacy configurations with an explicit project or allowlist retain their restrictions until you set a mode. Use `allowlist` with `engineering_allowlist` for exact roots. The following example replaces the entire denylist.
+
+```bash
+hebb config set engineering_denylist '["~/Documents/personal"]'
+hebb config set engineering_mode denylist
+hebb memory history pyproject.toml
+hebb memory history --session "session-id"
+```
+
+Stop hooks attach filtered evidence to new turns. A background worker extracts observations, and scheduled consolidation relates the evidence to conversation topics. File history shows edits and writes. Session history traces observations across turns. A passing verdict requires an explicit retest of the same failed target after a completed change. Calls without identifiers are skipped. Missing results stay unknown.
+
+Run `hebb config set engineering_mode disabled` to pause collection, processing, history and automatic recall. Existing memories are retained. Extraction tries each job up to three times. Conversation writes continue when the model is offline.

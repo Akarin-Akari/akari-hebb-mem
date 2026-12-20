@@ -15,6 +15,8 @@ from hebb.integrations.claude_code._client import (
     read_hook_input,
     resolve_session_id,
 )
+from hebb.integrations.engineering import scope
+from hebb.utils.audit_log import summarize_hits, write_audit_event
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +30,14 @@ _TOP_K_FETCH_MAX = 100
 _PROMPT_MIN_LEN = 4
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _SESSION_START_QUERY = "recent context and user preferences"
+# Minimum score advantage required for a current-session top hit to suppress
+# weaker cross-session injection (prevents echoing freshly written turns while
+# still allowing equally high-scoring cross-session memories through).
+_DOMINANT_SCORE_GAP = 0.15
+# Per-memory character cap when injecting into Claude Code / Codex hooks —
+# aligned with the Antigravity pipeline (2500 chars) so consolidated memories
+# render intact while bounding extreme raw turns.
+_MAX_INJECT_CHARS = 2500
 
 
 def _is_recall_worthy(prompt: str) -> bool:
@@ -57,7 +67,13 @@ def handle() -> None:
     """SessionStart: warm up with a generic background recall."""
     hook_input = read_hook_input()
     session_id = resolve_session_id(hook_input)
-    _recall_and_print(query=_SESSION_START_QUERY, current_session_id=session_id, timeout=20)
+    _recall_and_print(
+        query=_SESSION_START_QUERY,
+        current_session_id=session_id,
+        timeout=20,
+        cwd=hook_input.get("cwd"),
+        event_name="session_start",
+    )
 
 
 def handle_prompt() -> None:
@@ -77,10 +93,61 @@ def handle_prompt() -> None:
     prompt = strip_noise(hook_input.get("prompt", ""))
     if not _is_recall_worthy(prompt):
         return
-    _recall_and_print(query=prompt, current_session_id=session_id, timeout=5)
+    _recall_and_print(
+        query=prompt,
+        current_session_id=session_id,
+        timeout=5,
+        cwd=hook_input.get("cwd"),
+        event_name="pre_invocation",
+    )
 
 
-def _recall_and_print(query: str, current_session_id: str, timeout: float) -> None:
+def _top_score(results: list[dict[str, Any]]) -> float:
+    """Return the numeric top-1 score from a result list, or 0.0 when empty."""
+    if not results:
+        return 0.0
+    return round(float(results[0].get("score", 0) or 0), 4)
+
+
+def _skip_current_session_dominant(
+    raw: list[dict[str, Any]],
+    cross: list[dict[str, Any]],
+    current_session_id: str,
+) -> bool:
+    """Return True when raw top hits are dominated by the current session.
+
+    When the user is continuing a topic already saturated in the active session
+    and cross-session hits score noticeably lower, injecting those weaker
+    memories adds noise rather than value. Equally high-scoring cross-session
+    hits (e.g. surfaced via adaptive over-fetch) are NOT skipped.
+
+    Args:
+        raw: Full unfiltered search results (highest score first).
+        cross: Filtered cross-session results (current session excluded).
+        current_session_id: Active session identifier; ``""`` disables the check.
+
+    Returns:
+        ``True`` if cross-session injection should be skipped.
+    """
+    if not current_session_id or not raw or not cross:
+        return False
+
+    if not _is_current_session(raw[0], current_session_id):
+        return False
+
+    raw_top = _top_score(raw)
+    cross_top = _top_score(cross)
+    return (raw_top - cross_top) >= _DOMINANT_SCORE_GAP
+
+
+def _recall_and_print(
+    query: str,
+    current_session_id: str,
+    timeout: float,
+    *,
+    cwd: str | None = None,
+    event_name: str = "pre_invocation",
+) -> None:
     """Shared search → filter → emit pipeline for both hooks.
 
     A hook must never disturb the host: every step — connecting, searching,
@@ -93,6 +160,7 @@ def _recall_and_print(query: str, current_session_id: str, timeout: float) -> No
         current_session_id: Session id whose own memories are excluded from
             recall; ``""`` disables that filter.
         timeout: Per-request HTTP timeout in seconds.
+        event_name: Audit event label (``session_start`` or ``pre_invocation``).
     """
     try:
         client = get_client(timeout=timeout)
@@ -101,32 +169,91 @@ def _recall_and_print(query: str, current_session_id: str, timeout: float) -> No
         return
 
     try:
-        results = _fetch_filtered(client, query, current_session_id)
+        raw, results = _fetch_raw_and_cross(client, query, current_session_id, cwd)
     except Exception:
         logger.debug("Memory recall failed", exc_info=True)
         return
     finally:
         client.close()
 
+    if _skip_current_session_dominant(raw, results, current_session_id):
+        write_audit_event(
+            "skipped_current_session_dominant",
+            {
+                "outcome": "session_dominant",
+                "hook": event_name,
+                "session_id": current_session_id,
+                "query": query[:200],
+                "raw_count": len(raw),
+                "cross_count": len(results),
+                "raw_top_score": _top_score(raw),
+                "cross_top_score": _top_score(results),
+                "raw_top": summarize_hits(raw, limit=3),
+            },
+        )
+        return
+
     if not results:
+        write_audit_event(
+            event_name,
+            {
+                "outcome": "empty",
+                "session_id": current_session_id,
+                "query": query[:200],
+                "raw_count": len(raw),
+                "injected_count": 0,
+            },
+        )
         return
 
     try:
         _emit(results)
+        write_audit_event(
+            event_name,
+            {
+                "outcome": "injected",
+                "session_id": current_session_id,
+                "query": query[:200],
+                "raw_count": len(raw),
+                "injected_count": len(results),
+                "top_score": _top_score(results),
+                "hits": summarize_hits(results, limit=5),
+            },
+        )
     except Exception:
         # Response-shape drift (a missing ``content``/``memory`` key, a
         # non-string field) must not raise out of the hook.
         logger.debug("Memory recall output failed", exc_info=True)
 
 
+def _fetch_raw_and_cross(
+    client: httpx.Client,
+    query: str,
+    current_session_id: str,
+    cwd: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fetch raw full-corpus hits and cross-session hits, over-fetching when starved."""
+    top_k = _TOP_K_FETCH
+    while True:
+        resp = client.post(
+            "/api/v1/search",
+            json={"query": query, "top_k": top_k, "strict_recall": True, **scope(cwd)},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        results = data.get("results", []) or []
+
+        filtered = [r for r in results if not _is_current_session(r, current_session_id)]
+
+        # Enough survivors, or the service returned fewer than we asked for
+        # (so a bigger page can't help), or we've hit the over-fetch ceiling.
+        if len(filtered) >= _TOP_K_RETURN or len(results) < top_k or top_k >= _TOP_K_FETCH_MAX:
+            return results, filtered[:_TOP_K_RETURN]
+        top_k = min(top_k * 2, _TOP_K_FETCH_MAX)
+
+
 def _fetch_filtered(client: httpx.Client, query: str, current_session_id: str) -> list[dict[str, Any]]:
     """Search, then drop current-session hits, over-fetching when starved.
-
-    Filtering the current session *after* the fetch means a long active
-    session can consume most of a fixed page, leaving far fewer than
-    ``_TOP_K_RETURN`` cross-session results. When that happens the search is
-    re-issued with a larger ``top_k`` (doubling up to ``_TOP_K_FETCH_MAX``)
-    until enough survive the filter or the service has no more to give.
 
     Args:
         client: An open HTTP client for the Hebb Mind REST API.
@@ -140,23 +267,8 @@ def _fetch_filtered(client: httpx.Client, query: str, current_session_id: str) -
         Exception: Propagates any HTTP / JSON error to the caller, which logs
             it at debug and degrades to a no-op.
     """
-    top_k = _TOP_K_FETCH
-    while True:
-        resp = client.post(
-            "/api/v1/search",
-            json={"query": query, "top_k": top_k, "strict_recall": True},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        results = data.get("results", []) or []
-
-        filtered = [r for r in results if not _is_current_session(r, current_session_id)]
-
-        # Enough survivors, or the service returned fewer than we asked for
-        # (so a bigger page can't help), or we've hit the over-fetch ceiling.
-        if len(filtered) >= _TOP_K_RETURN or len(results) < top_k or top_k >= _TOP_K_FETCH_MAX:
-            return filtered[:_TOP_K_RETURN]
-        top_k = min(top_k * 2, _TOP_K_FETCH_MAX)
+    _, filtered = _fetch_raw_and_cross(client, query, current_session_id)
+    return filtered
 
 
 def _is_current_session(result: dict[str, Any], current_session_id: str) -> bool:
@@ -180,9 +292,11 @@ def _emit(results: list[dict[str, Any]]) -> None:
     lines: list[str] = []
     for r in results:
         mem = r.get("memory") or {}
-        content = mem.get("content")
+        content = str(mem.get("content") or "")
         if not content:
             continue
+        if len(content) > _MAX_INJECT_CHARS:
+            content = content[:_MAX_INJECT_CHARS] + "..."
         score = r.get("score", 0) or 0
         partition = mem.get("partition_id", "")
         tags = mem.get("tags") or []

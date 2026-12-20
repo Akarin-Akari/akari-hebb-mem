@@ -21,6 +21,7 @@ from hebb.retrieval.rerank import create_reranker
 from hebb.retrieval.searcher import MemorySearcher
 from hebb.scheduler.manager import SchedulerManager
 from hebb.server.auth import AntiCsrfMiddleware
+from hebb.server.engineering import EngineeringQueue
 from hebb.storage.factory import create_stores
 
 logger = logging.getLogger(__name__)
@@ -118,7 +119,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Consolidation run tracker (per-run log files + manifest). Reaps any run
     # left ``running`` by a previous process (crash / shutdown / sleep) to
     # ``interrupted``; a non-zero count means a run did not finish.
-    from hebb.constants import PartitionType
+    from hebb.constants import WORKING_PARTITIONS
     from hebb.server.consolidation_tracker import init_tracker
     from hebb.server.forgetting_tracker import init_forgetting_tracker
 
@@ -131,11 +132,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # the next boot rather than waiting for the daily cron ("下次继续").
     if interrupted and settings.llm_model:
         partitions = await ctx.partition_store.list()
-        hippo = next(
-            (p for p in partitions if p.id == PartitionType.HIPPOCAMPUS.value),
-            None,
-        )
-        pending = hippo.memory_count if hippo else 0
+        pending = sum(p.memory_count for p in partitions if p.id in WORKING_PARTITIONS)
         if pending > 0:
             logger.info(
                 "Detected %d interrupted consolidation run(s) with %d pending memories; scheduling catch-up",
@@ -153,7 +150,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.home_dir,
     )
 
-    yield
+    queue = EngineeringQueue(settings, ctx.memory_store, embedder) if settings.storage_type == "sqlite" else None
+    app.state.engineering_queue = queue
+    try:
+        yield
+    finally:
+        if queue:
+            await queue.close()
 
     # Shutdown
     scheduler.shutdown()

@@ -19,7 +19,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from hebb.agents.consolidation_agent import ConsolidationResult
 from hebb.config.settings import Settings
-from hebb.constants import PartitionType
+from hebb.constants import WORKING_PARTITIONS
 from hebb.embedding.base import EmbeddingProvider
 from hebb.graph.knowledge_graph import KnowledgeGraph
 from hebb.scheduler.consolidation_job import run_consolidation
@@ -290,7 +290,7 @@ class SchedulerManager:
 
             partitions = await self.partition_store.list()
             for partition in partitions:
-                if partition.id == PartitionType.HIPPOCAMPUS.value:
+                if partition.id in WORKING_PARTITIONS:
                     continue
                 # Per-partition forgetting policy (config-driven); a disabled
                 # partition is skipped entirely, and the retention params come from

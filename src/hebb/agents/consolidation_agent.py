@@ -6,6 +6,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 
+from hebb.agents.engineering import render, select_evidence
 from hebb.agents.llm_client import LLMClient
 from hebb.agents.prompts import (
     CONSOLIDATION_SYSTEM_PROMPT,
@@ -15,10 +16,12 @@ from hebb.agents.prompts import (
 )
 from hebb.agents.recall_agent import RecallAgent
 from hebb.config.settings import Settings
-from hebb.constants import PartitionType
+from hebb.config.tracking import active_projects
+from hebb.constants import ENGINEERING_PARTITIONS, PartitionType
 from hebb.embedding.base import EmbeddingProvider
 from hebb.graph.knowledge_graph import KnowledgeGraph
 from hebb.models.memory import Memory, MemoryCreate, MemoryMetadata, MemoryUpdate
+from hebb.retrieval.domains import is_engineering
 from hebb.storage.base import MemoryStore, PartitionStore
 from hebb.storage.purge import purge_memory
 
@@ -52,6 +55,7 @@ class ConsolidationAgent:
         embedder: EmbeddingProvider,
         settings: Settings | None = None,
     ) -> None:
+        self.settings = settings
         self.llm = llm
         self.recall = recall_agent
         self.memory_store = memory_store
@@ -89,11 +93,39 @@ class ConsolidationAgent:
         return "\n".join(
             f"- {p.id}: {p.name} — {p.description}"
             for p in partitions
-            if p.id != PartitionType.HIPPOCAMPUS.value and p.enabled
+            if p.id != PartitionType.HIPPOCAMPUS.value and p.id not in ENGINEERING_PARTITIONS and p.enabled
         )
+
+    async def _engineering(self, memory: Memory) -> ConsolidationResult:
+        result = ConsolidationResult(original_memory_id=memory.id, target_partition="kept")
+        meta = memory.metadata
+        if not self.settings or memory.partition_id != PartitionType.ENGINEERING_PENDING.value:
+            return result
+        project = getattr(meta, "engineering_project", None)
+        if project not in active_projects(self.settings, project):
+            return result
+        try:
+            evidence = meta.model_extra or {}
+            ids = await select_evidence(self.settings, evidence["events"], evidence["topics"])
+            data = render(meta, ids, consolidated=True)
+            embedding = await self.embedder.embed(data.content)
+            if project not in active_projects(self.settings, project):
+                return result
+            target = await self.memory_store.create(data, embedding=embedding)
+            if target.id != memory.id:
+                async with self.kg.lock:
+                    await purge_memory(self.memory_store, self.kg, memory.id)
+            result.target_partition = target.partition_id
+            result.new_memory_id = target.id
+        except Exception:
+            result.success = False
+            result.error = "Engineering consolidation deferred"
+        return result
 
     async def consolidate_memory(self, memory: Memory) -> ConsolidationResult:
         """Process a single memory from HIPPOCAMPUS to a target partition."""
+        if is_engineering(memory):
+            return await self._engineering(memory)
         result = ConsolidationResult(original_memory_id=memory.id)
 
         try:
@@ -215,6 +247,15 @@ class ConsolidationAgent:
         Returns:
             One ``ConsolidationResult`` per produced (or failed) memory.
         """
+        # Keep evidence out of general-purpose (possibly remote) summarization.
+        observations = [m for m in memories if is_engineering(m)]
+        if observations:
+            results = [await self._engineering(m) for m in observations]
+            dialogue = [m for m in memories if not is_engineering(m)]
+            if dialogue:
+                results.extend(await self.consolidate_session(dialogue, kg_lock))
+            return results
+
         # Sort by turn (None last), then by created_at
         memories.sort(
             key=lambda m: (
@@ -520,6 +561,9 @@ class ConsolidationAgent:
         self._skip_recall = keep_partition
         memories = await self.memory_store.get_by_partition(read_partition)
 
+        if source_partition is None and not keep_partition and self.settings and active_projects(self.settings):
+            memories = [*memories, *await self.memory_store.get_by_partition(PartitionType.ENGINEERING_PENDING.value)]
+
         # Group by session_id
         sessions: dict[str, list[Memory]] = {}
         standalone: list[Memory] = []
@@ -595,6 +639,8 @@ class ConsolidationAgent:
         Returns:
             The ``ConsolidationResult`` for this memory.
         """
+        if is_engineering(memory):
+            return await self._engineering(memory)
         result = ConsolidationResult(original_memory_id=memory.id)
         try:
             related: list[Memory] = []

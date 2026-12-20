@@ -8,7 +8,17 @@ users should use ``hebb service install`` / ``hebb service start``.
 
 from __future__ import annotations
 
+import logging
+
 import click
+
+
+def _configure_server_logging() -> None:
+    """Configure root logging so application readiness INFO logs reach the service log."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
 
 
 @click.command("_serve", hidden=True)
@@ -20,6 +30,7 @@ def serve_cmd(host: str | None, port: int | None) -> None:
 
     from hebb.config.loader import load_settings
 
+    _configure_server_logging()
     settings = load_settings()
     final_host = host or settings.host
     final_port = port or settings.port

@@ -152,8 +152,10 @@ _STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
-# Word characters: ASCII letters, digits, and any non-ASCII letter (CJK etc.).
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u00c0-\uffff]+")
+# Word characters: lowercase ASCII alphanumerics or Han/Kana/Hangul runs.
+# Narrowed deliberately so full-width punctuation, currency symbols, and other
+# non-CJK Unicode scripts never glue onto CJK tokens.
+_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _CJK_CHAR_RE = re.compile(r"([\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af])")
 _CJK_STOP_RE = re.compile(r"[的了在是和与及或对把被从到于中为有这那个吗呢啊着过]")

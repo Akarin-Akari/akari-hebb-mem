@@ -75,6 +75,10 @@ def load_settings(config_path: Path | None = None) -> Settings:
             if k in Settings.model_fields:
                 values[k] = v
 
+    # Preserve explicit restrictions and opt-outs from pre-mode configurations.
+    if "engineering_mode" not in values and ("engineering_project" in values or "engineering_allowlist" in values):
+        values["engineering_mode"] = "allowlist"
+
     env_mode = os.environ.get("HEBB_AUTO_UPGRADE")
     if env_mode in ("auto", "notify", "off"):
         values["auto_upgrade_mode"] = env_mode
@@ -208,7 +212,12 @@ def update_config_field(key: str, value: str, config_path: Path | None = None) -
     # Coerce value based on the field's type annotation
     field_info = Settings.model_fields[key]
     annotation = field_info.annotation
-    coerced = _coerce_value(value, annotation)
+    if key in ("engineering_allowlist", "engineering_denylist"):
+        coerced = json.loads(value)
+        if not isinstance(coerced, list):
+            raise ValueError("Expected a JSON array of repository paths")
+    else:
+        coerced = _coerce_value(value, annotation)
 
     with _ConfigLock(path):
         with open(path) as f:

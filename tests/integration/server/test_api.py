@@ -30,6 +30,11 @@ async def _mock_create_embedder(settings):
     return MockEmbedder()
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+
+
 @pytest.fixture
 def client(tmp_path: Path):
     """Create a test client with temporary DB and mocked embedder."""
@@ -37,14 +42,14 @@ def client(tmp_path: Path):
     config_path.write_text(
         json.dumps(
             {
-                "port": 8321,
+                "port": 8321, "rerank_enabled": False,
             }
         )
     )
 
     with (
         patch("hebb.config.loader.find_config_file", return_value=config_path),
-        patch("hebb.embedding.factory.create_embedder", side_effect=_mock_create_embedder),
+        patch("hebb.server.app.create_embedder", side_effect=_mock_create_embedder),
     ):
         from hebb.server.app import create_app
 
@@ -210,10 +215,10 @@ class TestSearchEndpoint:
         """With recall_strengthening_enabled=False (benchmark snapshot mode),
         a search must NOT mutate access_count."""
         config_path = tmp_path / "hebb.json"
-        config_path.write_text(json.dumps({"port": 8321, "recall_strengthening_enabled": False}))
+        config_path.write_text(json.dumps({"port": 8321, "rerank_enabled": False, "recall_strengthening_enabled": False}))
         with (
             patch("hebb.config.loader.find_config_file", return_value=config_path),
-            patch("hebb.embedding.factory.create_embedder", side_effect=_mock_create_embedder),
+            patch("hebb.server.app.create_embedder", side_effect=_mock_create_embedder),
         ):
             from hebb.server.app import create_app
 
@@ -247,3 +252,41 @@ class TestAdminEndpoints:
         assert "total_memories" in data
         assert "graph" in data
         assert "scheduler" in data
+
+
+def test_three_stop_hooks_round_trip(client, tmp_path, monkeypatch):
+    """Exercise transcript parsing, API persistence, retries and cross-session retrieval."""
+    from hebb.integrations.antigravity import hooks
+    from hebb.integrations.claude_code import stop
+    from hebb.integrations.codex import stop as codex
+
+    monkeypatch.setattr(client, "close", lambda: None)
+    monkeypatch.setattr(hooks, "_log_stop", lambda *a, **kw: None)
+    monkeypatch.setattr(stop, "write_audit_event", lambda *a, **kw: None)
+    for module, source in [(stop, "hook:stop"), (hooks, "hook:antigravity-stop"), (codex, "hook:codex-stop")]:
+        path = tmp_path / f"{source}.jsonl"
+        word = {stop: "bluequartz", hooks: "orangequartz", codex: "greenquartz"}[module]
+        rows = []
+        for role, text in [("user", f"Please remember {word}"), ("assistant", f"Stored {word}")]:
+            if module is hooks:
+                kind, author = ("USER_INPUT", "USER_EXPLICIT") if role == "user" else ("PLANNER_RESPONSE", "MODEL")
+                rows.append({"type": kind, "source": author, "content": text})
+            elif module is codex:
+                block = "input_text" if role == "user" else "output_text"
+                payload = {"type": "message", "role": role, "content": [{"type": block, "text": text}]}
+                rows.append({"type": "response_item", "timestamp": "2026-06-29T01:02:03Z", "payload": payload})
+            else:
+                rows.append({"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}})
+        path.write_text("\n".join(map(json.dumps, rows)))
+        event = {"session_id": word, "transcript_path": str(path), "conversationId": word, "transcriptPath": str(path)}
+        monkeypatch.setattr(module, "read_hook_input", lambda event=event: event)
+        monkeypatch.setattr(module, "_fast_client" if module is hooks else "get_client", lambda timeout: client)
+        handle = hooks.handle_stop if module is hooks else module.handle
+        handle()
+        handle()
+        items = client.get("/api/v1/memories").json()["items"]
+        saved = [item for item in items if item["metadata"].get("session_id") == word]
+        assert len(saved) == 1 and saved[0]["source"] == source
+        assert f"Stored {word}" in saved[0]["content"]
+        hits = client.post("/api/v1/search", json={"query": word, "strict_recall": True, "min_score": 0.0})
+        assert hits.json()["results"][0]["memory"]["id"] == saved[0]["id"]

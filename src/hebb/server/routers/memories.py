@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from hebb.constants import ENGINEERING_PARTITIONS
 from hebb.embedding.base import EmbeddingProvider
 from hebb.graph.knowledge_graph import KnowledgeGraph
 from hebb.ingest.normalizer import normalize
@@ -16,6 +17,7 @@ from hebb.server.dependencies import (
     get_memory_store,
     get_partition_store,
 )
+from hebb.server.engineering import EngineeringQueue
 from hebb.storage.base import MemoryStore, PartitionStore
 from hebb.storage.purge import purge_memory
 
@@ -36,6 +38,8 @@ async def _require_partition(partitions: PartitionStore, partition_id: str) -> N
     Raises:
         HTTPException: 404 if ``partition_id`` does not exist.
     """
+    if partition_id in ENGINEERING_PARTITIONS:
+        raise HTTPException(status_code=422, detail="Only the local observer may write engineering evidence")
     if await partitions.get(partition_id) is None:
         raise HTTPException(status_code=404, detail=f"Partition not found: {partition_id}")
 
@@ -71,16 +75,30 @@ async def get_memory(
     return memory
 
 
+def _observer_queue(request: Request) -> EngineeringQueue | None:
+    return getattr(request.app.state, "engineering_queue", None)
+
+
+class HookMemoryCreate(MemoryCreate):
+    """Transient evidence is never included in the dialogue record."""
+
+    observation: object | None = None
+
+
 @router.post("/memories", response_model=Memory, status_code=201)
 async def create_memory(
-    data: MemoryCreate,
+    data: HookMemoryCreate,
     store: MemoryStore = Depends(get_memory_store),
     embedder: EmbeddingProvider = Depends(get_embedder),
     partitions: PartitionStore = Depends(get_partition_store),
+    queue: EngineeringQueue | None = Depends(_observer_queue),
 ) -> Memory:
     await _require_partition(partitions, data.partition_id)
     embedding = await embedder.embed(data.content)
-    return await store.create(data, embedding=embedding)
+    memory = await store.create(MemoryCreate(**data.model_dump(exclude={"observation"})), embedding=embedding)
+    if getattr(data, "observation", None) and queue:
+        await queue.submit(memory, data.observation)
+    return memory
 
 
 @router.post("/memories/batch", response_model=list[Memory], status_code=201)
@@ -121,6 +139,9 @@ async def update_memory(
     # (None) is still a valid "no change". (INT-5)
     if data.content is not None and not data.content.strip():
         raise HTTPException(status_code=422, detail="content must not be empty or whitespace")
+    existing = await store.get(memory_id)
+    if existing and (existing.source == "engineering" or getattr(data.metadata, "engineering_project", None)):
+        raise HTTPException(status_code=422, detail="Engineering evidence and scope are immutable")
     memory = await store.update(memory_id, data)
     if not memory:
         raise HTTPException(status_code=404, detail="Memory not found")
@@ -151,6 +172,8 @@ async def ingest_conversation(
 ) -> IngestResponse:
     """Ingest a conversation export: auto-detect format, normalize, and store as memories."""
     await _require_partition(partitions, data.partition_id)
+    if data.source == "engineering":
+        raise HTTPException(status_code=422, detail="Engineering source is reserved")
     result = normalize(data.content, format_hint=data.format_hint)
 
     items: list[MemoryCreate] = []

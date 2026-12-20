@@ -28,7 +28,7 @@ MASKED_PLACEHOLDER = "__hebb_masked__"
 # Config keys whose values are secrets / credentials. embedding_http_headers is
 # a JSON blob that often carries an Authorization token, so it is masked like a
 # key; pg_url embeds a password in its userinfo.
-SENSITIVE_KEYS = ("llm_api_key", "pg_url", "embedding_api_key", "embedding_http_headers")
+SENSITIVE_KEYS = ("llm_api_key", "observer_llm_api_key", "pg_url", "embedding_api_key", "embedding_http_headers")
 
 
 def _is_masked(value: str | None) -> bool:

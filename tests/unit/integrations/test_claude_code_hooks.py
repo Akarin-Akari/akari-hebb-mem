@@ -1138,3 +1138,101 @@ class TestStopHook:
         assert "```" not in payload["content"]
         # Assistant text always kept verbatim.
         assert "[Assistant] Likely the column lacks a default." in payload["content"]
+
+
+class TestCurrentSessionDominantSkip:
+    def test_skips_injection_and_audits_when_current_session_dominates(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        audit_events: list[tuple[str, dict]] = []
+        monkeypatch.setattr(recall, "write_audit_event", lambda ev, payload: audit_events.append((ev, payload)))
+
+        client = _FakeClient(
+            {
+                "results": [
+                    {
+                        "score": 0.95,
+                        "memory": {
+                            "id": "c1",
+                            "partition_id": "mem_hippocampus",
+                            "content": "Fresh turn 1",
+                            "tags": [],
+                            "metadata": {"session_id": "s1"},
+                        },
+                    },
+                    {
+                        "score": 0.91,
+                        "memory": {
+                            "id": "c2",
+                            "partition_id": "mem_hippocampus",
+                            "content": "Fresh turn 2",
+                            "tags": [],
+                            "metadata": {"session_id": "s1"},
+                        },
+                    },
+                    {
+                        "score": 0.89,
+                        "memory": {
+                            "id": "c3",
+                            "partition_id": "mem_hippocampus",
+                            "content": "Fresh turn 3",
+                            "tags": [],
+                            "metadata": {"session_id": "s1"},
+                        },
+                    },
+                    {
+                        "score": 0.88,
+                        "memory": {
+                            "id": "c4",
+                            "partition_id": "mem_hippocampus",
+                            "content": "Fresh turn 4",
+                            "tags": [],
+                            "metadata": {"session_id": "s1"},
+                        },
+                    },
+                    {
+                        "score": 0.60,
+                        "memory": {
+                            "id": "o1",
+                            "partition_id": "mem_semantic",
+                            "content": "Old cross-session memory",
+                            "tags": [],
+                            "metadata": {"session_id": "other"},
+                        },
+                    },
+                ]
+            }
+        )
+        monkeypatch.setattr(
+            recall,
+            "read_hook_input",
+            lambda: {"session_id": "s1", "prompt": "continue debugging current session issue"},
+        )
+        monkeypatch.setattr(recall, "get_client", lambda timeout=5: client)
+
+        recall.handle_prompt()
+
+        assert capsys.readouterr().out == ""
+        assert len(audit_events) == 1
+        event_name, payload = audit_events[0]
+        assert event_name == "skipped_current_session_dominant"
+        assert payload["outcome"] == "session_dominant"
+        assert payload["raw_top_score"] == 0.95
+        assert payload["cross_top_score"] == 0.60
+
+
+def test_capture_and_inject_limits_aligned_across_pipelines(capsys: pytest.CaptureFixture[str]) -> None:
+    from hebb.integrations.claude_code import transcript as cc_transcript
+    from hebb.integrations.codex import transcript as codex_transcript
+
+    assert cc_transcript._MAX_USER_LEN == 7500
+    assert cc_transcript._MAX_ASSISTANT_LEN == 2000
+    assert codex_transcript._MAX_USER_LEN == 7500
+    assert codex_transcript._MAX_ASSISTANT_LEN == 2000
+    assert recall._MAX_INJECT_CHARS == 2500
+
+    long_content = "a" * 3000
+    recall._emit([{"score": 0.9, "memory": {"partition_id": "mem_semantic", "content": long_content, "tags": []}}])
+    out = capsys.readouterr().out
+    assert ("a" * 2500 + "...") in out
+    assert ("a" * 2501) not in out

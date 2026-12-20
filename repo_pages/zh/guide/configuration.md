@@ -137,3 +137,49 @@ hebb setup --region cn
 ```bash
 hebb config set hf_endpoint https://hf-mirror.com
 ```
+
+## 本地工程记忆
+
+新配置默认使用黑名单模式。在使用 SQLite 和本地嵌入模型的工作区中，先将 `observer_llm_model`、`observer_llm_base_url` 配置为本机的提炼模型和地址，再将 `llm_model`、`llm_base_url` 配置为本机的整理模型和地址。两个端点都需要支持 OpenAI 格式的对话请求，地址应指向本机回环接口，包含服务所需的路径前缀，例如 `/v1`。修改模型配置后重启服务。
+
+### 仓库跟踪模式
+
+- `engineering_mode=denylist` 是默认模式。首次出现支持的工具事件时自动识别 Git 仓库，无需登记，也不会扫描磁盘。非 Git 目录跳过。新接触的工作项目同样适用，可提前排除其上级目录。
+- `engineering_mode=allowlist` 仅采集白名单内的仓库。空列表不采集。
+- `engineering_mode=disabled` 暂停工程采集、后台处理、历史查询和自动召回。
+
+未声明模式但已有旧字段 `engineering_project` 或 `engineering_allowlist` 的配置沿用白名单行为。显式设置模式即可切换。黑名单模式忽略白名单限制。已识别仓库的本机路径和项目哈希存放在本地 `engineering.sqlite3`，绝对路径不进入工程记忆正文或模型输入。
+
+`engineering_allowlist` 列出允许采集的 Git 仓库根目录，`engineering_denylist` 列出禁止采集的仓库或其上级目录。使用绝对路径或 `~/`。路径先解析符号链接，黑名单优先。白名单精确匹配，白名单模式下嵌套仓库和独立工作树需单独授权。配置只影响工程证据，普通对话仍按原设置处理。
+
+每次命令替换对应的完整列表。以下示例使用 macOS 的 shell 引号。
+
+```bash
+hebb config set engineering_denylist '["~/Documents/personal"]'
+hebb config set engineering_mode denylist
+```
+
+一轮内的文件编辑、补丁和测试按目标文件或命令工作目录分别归属。支持显式工作目录和简单的 `cd 目录 && pytest`。从个人仓库编辑允许跟踪的外部文件时，只将外部工具证据放入对应项目，不附加个人对话主题。复杂动态脚本无法可靠还原，可能被跳过。自动召回仍只看当前仓库。在允许跟踪的项目内查询历史：
+
+```bash
+hebb memory history pyproject.toml
+hebb memory history --session "会话标识"
+```
+
+启用后，Stop 钩子随新对话提交筛选过的工具证据。后台按轮提炼，定时整理时结合对话主题保留证据。查询文件时只列出编辑和写入记录。查看会话时可按轮追溯同一会话的操作。只有同一验证目标在变更完成后明确复测通过，才会标记为已通过。缺少调用标识的事件会跳过。缺少返回值的操作保留未知状态。
+
+### 工程记忆隔离
+
+工程观察先写入 `mem_engineering_pending`，本地整理后进入 `mem_engineering`。待整理的记录不参与遗忘，长期工程记录默认基础半衰期为 30 天，可以用 `forgetting_overrides.mem_engineering` 单独调整。升级时 SQLite 会将旧版 `source=engineering` 的海马体和程序性记录连同索引迁入对应分区，保留原始 ID。
+
+默认会话启动、日常聊天、个人经历和偏好查询不注入工具证据。自动召回使用本地关键词判断意图，还需要匹配 Git 仓库。每 10 条结果的建议分配如下。
+
+| 场景 | 个人及其他 | 通用程序性 | 工程上限 |
+|---|---:|---:|---:|
+| 技术咨询 | 3 | 5 | 2 |
+| 项目开发、排错 | 2 | 2 | 6 |
+| 项目变更历史 | 1 | 1 | 8 |
+
+非工程候选可补位，工程记录不超过上限。未识别为技术问题时不召回工程记录，明确查询文件可用 `hebb memory history`。这些限制针对工具观察和自动召回。普通聊天里的技术文字仍按原规则整理，具有本地管理权限的用户仍可查看记忆列表。
+
+执行 `hebb config set engineering_mode disabled` 可停止所有仓库的工程采集、提炼与自动召回。旧版 `engineering_project` 仅在未设置新白名单时生效。移除授权不会删除已有记忆，未处理任务会保留至恢复授权。模型不可用时，每个任务最多尝试三次，对话照常写入。
