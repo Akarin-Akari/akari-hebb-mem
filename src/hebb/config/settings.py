@@ -131,13 +131,16 @@ class Settings(BaseModel):
     )
 
     # Relevance floor for strict recall surfaces (Claude Code hook, MCP). Those
-    # callers send strict_recall=True and the server drops any result scoring
-    # below this. Does not affect the console Search page, which is unfiltered.
+    # The candidate gate precedes reranking. The final gate uses blended scores.
     recall_min_score: float = Field(
         default=0.8,
         ge=0.0,
         le=1.0,
-        description="Min relevance score (0-1) for hook/MCP recall; results below are dropped (console Search unaffected)",
+        description="Minimum candidate score before strict recall reranking",
+    )
+
+    recall_final_min_score: float = Field(
+        default=0.4, ge=0.0, le=1.0, description="Minimum blended score after strict recall reranking"
     )
 
     # Retrieval-induced strengthening ("提取即强化" / testing effect): when a
@@ -152,7 +155,25 @@ class Settings(BaseModel):
         description="On a search hit, strengthen returned memories (access_count + recency) so recall feeds the forgetting TTL",
     )
 
-    # LLM
+    # Repository tracking
+    engineering_mode: Literal["denylist", "allowlist", "disabled"] = "denylist"
+    engineering_project: str = Field(default="", description="Opt-in absolute Git root for local tool evidence")
+    engineering_allowlist: list[str] | None = Field(default=None, description="Exact Git roots in allowlist mode")
+    engineering_denylist: list[str] = Field(default_factory=list, description="Excluded Git roots and parent directories")
+
+    @field_validator("engineering_allowlist", "engineering_denylist")
+    @classmethod
+    def validate_tracking_paths(cls, paths: list[str] | None) -> list[str] | None:
+        """Reject ambiguous paths instead of resolving against a daemon's cwd."""
+        if paths is not None:
+            for path in paths:
+                if not Path(path).expanduser().is_absolute():
+                    raise ValueError("Tracking paths must be absolute or start with ~/")
+        return paths
+
+    observer_llm_model: str | None = None
+    observer_llm_base_url: str | None = None
+    observer_llm_api_key: str | None = None
     llm_model: str | None = Field(default=None, description="LLM model identifier (e.g. openai/gpt-4o-mini)")
     llm_base_url: str | None = Field(default=None, description="Custom LLM API base URL")
     llm_api_key: str | None = Field(default=None, description="LLM provider API key")

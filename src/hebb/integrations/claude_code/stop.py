@@ -16,6 +16,8 @@ from hebb.integrations.claude_code.transcript import (
     extract_last_turn,
     format_turn_memory,
 )
+from hebb.integrations.engineering import scope, submission
+from hebb.utils.audit_log import write_audit_event
 
 logger = logging.getLogger(__name__)
 
@@ -48,15 +50,17 @@ def handle() -> None:
         return
 
     try:
-        _record_turn(client, transcript_path, session_id, project)
+        _record_turn(client, transcript_path, session_id, project, hook_input.get("cwd"))
     finally:
         client.close()
 
 
-def _record_turn(client: httpx.Client, transcript_path: str, session_id: str, project: str | None) -> None:
+def _record_turn(
+    client: httpx.Client, transcript_path: str, session_id: str, project: str | None, cwd: str | None = None
+) -> None:
     """Extract last turn from transcript and write it as a memory."""
     try:
-        summary = extract_last_turn(transcript_path)
+        summary = extract_last_turn(transcript_path, **scope(cwd, capture=True))
     except Exception:
         logger.debug("Transcript parsing failed", exc_info=True)
         return
@@ -88,6 +92,10 @@ def _record_turn(client: httpx.Client, transcript_path: str, session_id: str, pr
     }
     # Stamp the turn index so successive Stop writes for one session stay
     # ordered for session consolidation and can anchor turn-window expansion.
+    evidence = submission(client, summary.observation)
+    capture_project = summary.observation.get("project") if evidence else None
+    if capture_project:
+        metadata["capture_project"] = capture_project
     if summary.turn is not None:
         metadata["turn"] = summary.turn
 
@@ -95,7 +103,7 @@ def _record_turn(client: httpx.Client, transcript_path: str, session_id: str, pr
     # host retries the hook). Without a guard each re-fire would create a
     # duplicate memory. When the turn index is known, skip the write if a
     # memory for this session_id+turn already exists.
-    if summary.turn is not None and _already_written(client, session_id, summary.turn):
+    if summary.turn is not None and _already_written(client, session_id, summary.turn, "hook:stop", capture_project):
         logger.debug("Turn already recorded (session=%s turn=%s); skipping", session_id, summary.turn)
         return
 
@@ -108,16 +116,27 @@ def _record_turn(client: httpx.Client, transcript_path: str, session_id: str, pr
                 "importance_score": 4.0,
                 "tags": tags,
                 "metadata": metadata,
+                **evidence,
                 "source": "hook:stop",
             },
         )
         resp.raise_for_status()
         logger.debug("Turn summary recorded")
+        write_audit_event(
+            "stop",
+            {
+                "outcome": "recorded",
+                "session_id": session_id,
+                "turn": summary.turn,
+                "project": project or "",
+                "content_len": len(content),
+            },
+        )
     except Exception:
         logger.debug("Turn summary write failed", exc_info=True)
 
 
-def _already_written(client: httpx.Client, session_id: str, turn: int) -> bool:
+def _already_written(client: httpx.Client, session_id: str, turn: int, source: str, project_key: str | None) -> bool:
     """Return whether a memory for this session_id+turn was already written.
 
     Scans the most-recent slice of the hook partition (newest first) for a
@@ -150,7 +169,11 @@ def _already_written(client: httpx.Client, session_id: str, turn: int) -> bool:
         return False
 
     for item in data.get("items", []) or []:
+        if not isinstance(item, dict) or item.get("source") == "engineering":
+            continue
         meta = item.get("metadata") or {}
+        if project_key and (item.get("source") != source or meta.get("capture_project") != project_key):
+            continue
         if meta.get("session_id") == session_id and meta.get("turn") == turn:
             return True
     return False

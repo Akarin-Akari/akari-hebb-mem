@@ -272,3 +272,65 @@ async def test_build_idf_none_when_corpus_empty() -> None:
         graph=None,
     )
     assert await searcher._build_idf("anything here", None) is None
+
+
+async def test_strict_final_floor_is_independent_of_candidate_floor() -> None:
+    mem = _mem("the capital of sweden is stockholm")
+    searcher = _searcher_with_vector_hit(mem, reranker=FakeReranker(0.01))
+    query = MemoryQuery(query="capital of sweden", strict_recall=True, min_score=0.5, final_min_score=0.4)
+    assert not (await searcher.search(query)).results
+    assert (await searcher.search(query.model_copy(update={"final_min_score": 0.0}))).results
+
+
+async def test_strict_diversity(memory_store, partition_store, settings) -> None:
+    from hebb.models.memory import MemoryCreate
+
+    first = MemoryCreate(content="Configure local Hebb hooks", partition_id="mem_semantic", source="consolidation")
+    vector = [1.0] + [0.0] * (settings.embedding_dim - 1)
+    one = await memory_store.create(first, vector)
+    assert (await memory_store.create(first, vector)).id == one.id
+    second = first.model_copy(update={"content": "Set up local Hebb hooks"})
+    await memory_store.create(second, vector)
+    await memory_store.create(first.model_copy(update={"content": "Hebb indexing"}), vector[::-1])
+    searcher = MemorySearcher(store=memory_store, embedder=FakeEmbedder(), graph_expansion_enabled=False,
+                              vector_search_enabled=False)
+    query = MemoryQuery(query="Hebb", strict_recall=True)
+    assert len((await searcher.search(query)).results) == 2
+    assert len((await searcher.search(query.model_copy(update={"strict_recall": False}))).results) == 3
+
+
+async def test_unscored_tail_cannot_bypass_final_floor() -> None:
+    from unittest.mock import AsyncMock
+
+    first, second = _mem("example one"), _mem("example two")
+    searcher = _searcher_with_vector_hit(first, reranker=FakeReranker(0.001, top_n=1))
+    searcher._vector_search = AsyncMock(return_value=[(first, 0.95), (second, 0.94)])
+    query = MemoryQuery(query="example", strict_recall=True, final_min_score=0.4)
+    assert not (await searcher.search(query)).results
+
+
+async def test_duplicate_turns_preserve_session_neighbors_and_independent_expiry(
+    memory_store, partition_store, settings
+) -> None:
+    from hebb.models.memory import MemoryCreate, MemoryMetadata
+
+    async def record(session: str, turn: int, text: str) -> Memory:
+        data = MemoryCreate(content=text, metadata=MemoryMetadata(session_id=session, turn=turn), source="hook:stop")
+        return await memory_store.create(data, [1.0] + [0.0] * (settings.embedding_dim - 1))
+
+    before = await record("alpha", 1, "First context")
+    anchor = await record("alpha", 2, "indigoquartz")
+    after = await record("alpha", 3, "Last context")
+    duplicate = await record("beta", 2, "indigoquartz")
+    assert anchor.id != duplicate.id
+    searcher = MemorySearcher(store=memory_store, embedder=FakeEmbedder(), graph_expansion_enabled=False,
+                              vector_search_enabled=False)
+    query = MemoryQuery(query="indigoquartz", strict_recall=True)
+    assert len((await searcher.search(query)).results) == 1
+    assert not await memory_store.delete_expired()
+    await memory_store.update_expiry(duplicate.id, "2000-01-01T00:00:00+00:00")
+    assert await memory_store.delete_expired() == [duplicate.id]
+    response = await searcher.search(query.model_copy(update={"prev_turns": 1, "next_turns": 1}))
+    assert [hit.memory.id for hit in response.results] == [anchor.id]
+    assert [neighbor.id for neighbor in response.related] == [before.id, after.id]
+    assert not await memory_store.normalized_vectors([duplicate.id])

@@ -283,5 +283,16 @@ async def initialize_schema(
     # so partition filtering pushes into the BM25 ranking step instead
     # of being a post-filter that starves small partitions globally.
     await _ensure_fts_table(db)
-
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_engineering_source ON memories(source) WHERE source='engineering'")
+    # Move only legacy observer records. Keep IDs, payloads and all personal rows unchanged.
+    if create_vec_table:
+        for old, new in (("mem_hippocampus", "mem_engineering_pending"), ("mem_procedural", "mem_engineering")):
+            rows = await db.execute("SELECT id FROM memories WHERE source='engineering' AND partition_id=?", (old,))
+            changes = [(new, row[0]) for row in await rows.fetchall()]
+            if changes:
+                await db.executemany("UPDATE memory_fts SET partition_id=? WHERE memory_id=?", changes)
+                columns = await db.execute("PRAGMA table_info(memory_embeddings)")
+                if any(col[1] == "partition_id" for col in await columns.fetchall()):
+                    await db.executemany("UPDATE memory_embeddings SET partition_id=? WHERE memory_id=?", changes)
+                await db.executemany("UPDATE memories SET partition_id=? WHERE id=?", changes)
     await db.commit()

@@ -9,6 +9,8 @@ from pathlib import Path
 
 import click
 
+from hebb.integrations.claude_code.install import _is_hebb_hook
+
 
 def _find_settings_path(scope: str) -> Path:
     if scope == "project":
@@ -22,41 +24,47 @@ def handle(scope: str) -> None:
     _remove_mcp_with_claude_cli(scope)
     settings_path = _find_settings_path(scope)
 
-    if not settings_path.exists():
+    if not settings_path.is_file():
         click.echo(f"No settings found at {settings_path}")
         return
 
     try:
-        settings = json.loads(settings_path.read_text())
+        raw = settings_path.read_text(encoding="utf-8").strip()
+        if not raw:
+            click.echo("Settings file is empty, nothing to remove.")
+            return
+        settings = json.loads(raw)
+        if not isinstance(settings, dict):
+            click.secho(f"Error reading {settings_path}", fg="red")
+            return
     except (json.JSONDecodeError, OSError):
         click.secho(f"Error reading {settings_path}", fg="red")
         return
 
     changed = False
 
-    # Remove any hook whose command resolves to a hebb invocation. Matches
-    # the current ``claude-code`` name as well as the legacy ``cc`` name, in
-    # any of the three shapes the installer may have written: bare,
-    # absolute, or ``python -m hebb.cli.main`` fallback.
-    def _is_hebb(cmd: str) -> bool:
-        return any(
-            marker in cmd
-            for marker in (
-                "hebb claude-code ",
-                "/hebb claude-code ",
-                "hebb.cli.main claude-code ",
-                "hebb cc ",
-                "/hebb cc ",
-                "hebb.cli.main cc ",
-            )
-        )
-
-    hooks = settings.get("hooks", {})
+    raw_hooks = settings.get("hooks")
+    hooks = raw_hooks if isinstance(raw_hooks, dict) else {}
     for event in list(hooks.keys()):
+        entries = hooks[event]
+        if not isinstance(entries, list):
+            continue
         filtered = []
-        for entry in hooks[event]:
+        for entry in entries:
+            if not isinstance(entry, dict):
+                filtered.append(entry)
+                continue
             entry_hooks = entry.get("hooks", [])
-            kept = [h for h in entry_hooks if not _is_hebb(h.get("command", ""))]
+            if not isinstance(entry_hooks, list):
+                filtered.append(entry)
+                continue
+            kept = [
+                h
+                for h in entry_hooks
+                if not (isinstance(h, dict) and _is_hebb_hook(str(h.get("command", ""))))
+            ]
+            if len(kept) != len(entry_hooks):
+                changed = True
             if kept:
                 entry["hooks"] = kept
                 filtered.append(entry)
@@ -66,25 +74,25 @@ def handle(scope: str) -> None:
             del hooks[event]
             changed = True
 
-    if hooks != settings.get("hooks", {}):
+    if hooks:
         settings["hooks"] = hooks
-        changed = True
-    if not hooks and "hooks" in settings:
+    elif "hooks" in settings and isinstance(raw_hooks, dict):
         del settings["hooks"]
         changed = True
 
     # Remove MCP server
-    mcp_servers = settings.get("mcpServers", {})
+    raw_mcp = settings.get("mcpServers")
+    mcp_servers = raw_mcp if isinstance(raw_mcp, dict) else {}
     if "hebb" in mcp_servers:
         del mcp_servers["hebb"]
         changed = True
     if mcp_servers:
         settings["mcpServers"] = mcp_servers
-    elif "mcpServers" in settings:
+    elif "mcpServers" in settings and isinstance(raw_mcp, dict):
         del settings["mcpServers"]
 
     if changed:
-        settings_path.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
+        settings_path.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         click.secho(f"Removed hebb from {settings_path}", fg="green")
     else:
         click.echo("hebb not found in settings, nothing to remove.")
@@ -95,9 +103,12 @@ def handle(scope: str) -> None:
 def _remove_mcp_with_claude_cli(scope: str) -> None:
     if not shutil.which("claude"):
         return
-    subprocess.run(
-        ["claude", "mcp", "remove", "--scope", scope, "hebb"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        subprocess.run(
+            ["claude", "mcp", "remove", "--scope", scope, "hebb"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        pass

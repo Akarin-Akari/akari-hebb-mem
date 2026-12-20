@@ -13,10 +13,17 @@ from typing import Any
 import aiosqlite
 import numpy as np
 
+from hebb.constants import ENGINEERING_PARTITIONS, SYSTEM_PARTITIONS
 from hebb.models.memory import Memory, MemoryCreate, MemoryMetadata, MemoryUpdate
 from hebb.retrieval.fts_query import build_fts_query, format_fts_term, tokenize_fts_text
 
 logger = logging.getLogger(__name__)
+
+# vec0 accepts an ID subquery as a prefilter, so a larger unrelated repository
+# cannot displace the active project's matches before the KNN limit.
+_PROJECT_FILTER = """AND memory_id IN (
+    SELECT id FROM memories WHERE source='engineering' AND metadata->>'engineering_project'=?
+)"""
 
 # See `hebb.storage.base` — alias the builtin so class-scope annotations
 # don't resolve to the `list` method defined below.
@@ -104,8 +111,28 @@ class SQLiteMemoryStore:
         self._vec_dim_loaded = True
         return self._vec_dim
 
+    async def normalized_vectors(self, ids: _List[str]) -> dict[str, np.ndarray]:
+        """Read stored unit vectors in one batch for recall diversity."""
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        cursor = await self.db.execute(
+            f"SELECT memory_id, embedding FROM memory_embeddings WHERE memory_id IN ({marks})", ids
+        )
+        vectors = {}
+        for mid, blob in await cursor.fetchall():
+            vector = np.frombuffer(blob, dtype=np.float32)
+            norm = np.linalg.norm(vector)
+            if norm > 0:
+                vectors[mid] = vector / norm
+        return vectors
+
     async def create(self, data: MemoryCreate, embedding: _List[float] | None = None) -> Memory:
-        memory_id = str(uuid.uuid4())
+        observation = getattr(data.metadata, "observation_id", None) if data.source == "engineering" else None
+        memory_id = (
+            str(uuid.uuid5(uuid.NAMESPACE_URL, f"hebb:{data.partition_id}:{observation}"))
+            if observation else str(uuid.uuid4())
+        )
         now = _now_iso()
         vec_bytes: bytes | None = None
         if embedding:
@@ -117,6 +144,24 @@ class SQLiteMemoryStore:
         async with self._write_lock:
             await self._begin()
             try:
+                # Collapse retries only when provenance and all stored facts agree.
+                metadata = json.dumps(data.metadata.model_dump(exclude_none=True))
+                if observation:
+                    cursor = await self.db.execute("SELECT * FROM memories WHERE id=?", (memory_id,))
+                    previous = await cursor.fetchone()
+                    if previous:
+                        await self.db.commit()
+                        return _row_to_memory(previous)
+                if data.source in {"consolidation", "hook:stop", "hook:codex-stop", "hook:antigravity-stop"}:
+                    cursor = await self.db.execute(
+                        """SELECT * FROM memories WHERE partition_id=? AND content=? AND source=?
+                           AND metadata=? AND tags=? AND importance_score=? LIMIT 1""",
+                        (data.partition_id, data.content, data.source, metadata, json.dumps(data.tags), data.importance_score),
+                    )
+                    previous = await cursor.fetchone()
+                    if previous:
+                        await self.db.commit()
+                        return _row_to_memory(previous)
                 await self.db.execute(
                     """INSERT INTO memories
                        (id, partition_id, content, importance_score, tags, metadata, source,
@@ -128,7 +173,7 @@ class SQLiteMemoryStore:
                         data.content,
                         data.importance_score,
                         json.dumps(data.tags),
-                        json.dumps(data.metadata.model_dump(exclude_none=True)),
+                        metadata,
                         data.source,
                         now,
                         now,
@@ -263,11 +308,23 @@ class SQLiteMemoryStore:
                 raise
         return deleted
 
+    async def recall_partitions(self) -> _List[str] | None:
+        """Split candidates before KNN/FTS limits only when project evidence exists."""
+        cursor = await self.db.execute(
+            "SELECT 1 FROM memories WHERE partition_id IN (?, ?) LIMIT 1", ENGINEERING_PARTITIONS
+        )
+        if not await cursor.fetchone():
+            return None
+        custom = await self.db.execute("SELECT id FROM partitions WHERE is_system=0")
+        return sorted({p.value for p in SYSTEM_PARTITIONS} | {r[0] for r in await custom.fetchall()})
+
     async def search_by_vector(
         self,
         query_embedding: _List[float],
         top_k: int = 10,
         partition_ids: _List[str] | None = None,
+        *,
+        project: str | None = None,
     ) -> _List[tuple[Memory, float]]:
         """Partition-aware vector KNN.
 
@@ -291,8 +348,9 @@ class SQLiteMemoryStore:
                         WHERE me.embedding MATCH ?
                           AND k = ?
                           AND me.partition_id IN ({placeholders})
+                          {_PROJECT_FILTER if project else ""}
                         ORDER BY me.distance""",
-                    (vec_bytes, k, *partition_ids),
+                    (vec_bytes, k, *partition_ids, *((project,) if project else ())),
                 )
             else:
                 cursor = await self.db.execute(
@@ -341,6 +399,8 @@ class SQLiteMemoryStore:
         query: str,
         top_k: int = 10,
         partition_ids: _List[str] | None = None,
+        *,
+        project: str | None = None,
     ) -> _List[tuple[Memory, float]]:
         """Partition-aware FTS5 BM25 search.
 
@@ -363,9 +423,10 @@ class SQLiteMemoryStore:
                         FROM memory_fts f
                         WHERE memory_fts MATCH ?
                           AND f.partition_id IN ({placeholders})
+                          {_PROJECT_FILTER if project else ""}
                         ORDER BY rank
                         LIMIT ?""",
-                    (match_expr, *partition_ids, top_k * 3),
+                    (match_expr, *partition_ids, *((project,) if project else ()), top_k * 3),
                 )
             else:
                 cursor = await self.db.execute(
@@ -457,7 +518,7 @@ class SQLiteMemoryStore:
     async def rebuild_fts(self) -> int:
         """Rebuild the FTS5 index from all rows in ``memories``."""
         cursor = await self.db.execute("SELECT id, partition_id, content, tags FROM memories")
-        rows = await cursor.fetchall()
+        rows = list(await cursor.fetchall())
         async with self._write_lock:
             await self._begin()
             try:

@@ -9,6 +9,7 @@ from typing import Any
 
 from hebb.ingest.noise import clean_user_input
 from hebb.integrations.claude_code.transcript import TurnSummary
+from hebb.integrations.engineering import CaptureScope, observe
 
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _ADDITIONAL_METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL)
@@ -107,7 +108,9 @@ def extract_recent_context(
     return "\n".join(blocks)
 
 
-def extract_last_turn(transcript_path: str | Path) -> TurnSummary | None:
+def extract_last_turn(
+    transcript_path: str | Path, *, engineering_scope: CaptureScope | None = None
+) -> TurnSummary | None:
     """Extract the last human turn and assistant reply from an Antigravity ``transcript.jsonl``."""
     entries = _parse_entries(transcript_path)
     human_indices = _human_turn_indices(entries)
@@ -143,6 +146,9 @@ def extract_last_turn(transcript_path: str | Path) -> TurnSummary | None:
     summary.assistant_output = _last_model_reply(segment, max_len=_MAX_ASSISTANT_LEN)
     if not summary.assistant_output:
         return None
+
+    if engineering_scope and summary.turn is not None:
+        summary.observation = observe("antigravity", segment, *engineering_scope)
 
     summary.tools = _dedup(summary.tools)
     summary.mcps = _dedup(summary.mcps)

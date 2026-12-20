@@ -18,7 +18,7 @@ from hebb.agents.consolidation_agent import ConsolidationAgent, ConsolidationRes
 from hebb.agents.llm_client import LLMClient
 from hebb.agents.recall_agent import RecallAgent
 from hebb.config.settings import Settings
-from hebb.constants import PartitionType
+from hebb.constants import WORKING_PARTITIONS
 from hebb.embedding.base import EmbeddingProvider
 from hebb.graph.knowledge_graph import KnowledgeGraph
 from hebb.retrieval.searcher import MemorySearcher
@@ -131,9 +131,12 @@ async def run_consolidation(
         return []
 
     if not source_partitions:
-        pending = await memory_store.list(partition_id=PartitionType.HIPPOCAMPUS.value, limit=1)
-        if not pending:
-            logger.info("Skipping consolidation: no pending memories in %s", PartitionType.HIPPOCAMPUS.value)
+        for partition in WORKING_PARTITIONS:
+            items, _ = await memory_store.list(partition_id=partition, limit=1)
+            if items:
+                break
+        else:
+            logger.info("Skipping consolidation: no pending memories")
             return []
 
     async with _on_demand_consolidation_llm(settings):

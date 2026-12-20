@@ -195,8 +195,9 @@ export async function renderConsolidate(root) {
     try {
       const stats = await api.getStats();
       const jobs = stats.scheduler?.jobs || {};
-      const hippo = stats.partitions.find(p => p.id === 'mem_hippocampus');
-      const pending = hippo ? hippo.memory_count : 0;
+      const pending = stats.partitions
+        .filter(p => ['mem_hippocampus', 'mem_engineering_pending'].includes(p.id))
+        .reduce((total, p) => total + p.memory_count, 0);
 
       const consNext = jobs.consolidation_job?.next_run_time;
       const consAuto = consNext ? t('maint.auto_next', { time: fmtTime(consNext) }) : t('maint.auto_bg');

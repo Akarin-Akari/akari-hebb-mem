@@ -5,7 +5,9 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from hebb.constants import ENGINEERING_PARTITIONS
 
 
 def _utcnow() -> datetime:
@@ -41,6 +43,17 @@ class MemoryCreate(BaseModel):
     tags: list[str] = Field(default_factory=list)
     metadata: MemoryMetadata = Field(default_factory=MemoryMetadata)
     source: str | None = Field(default=None, description="Origin: 'api', 'agent', 'consolidation'")
+
+    @model_validator(mode="after")
+    def check_domain(self) -> MemoryCreate:
+        """Reject writes that mix project evidence with general memories."""
+        project = getattr(self.metadata, "engineering_project", None)
+        if self.source == "engineering":
+            if self.partition_id not in ENGINEERING_PARTITIONS or not isinstance(project, str) or not project.strip():
+                raise ValueError("Engineering evidence requires a project and an engineering partition")
+        elif self.partition_id in ENGINEERING_PARTITIONS or project is not None:
+            raise ValueError("Engineering scope is reserved for engineering evidence")
+        return self
 
 
 class MemoryUpdate(BaseModel):
@@ -90,6 +103,8 @@ class MemoryQuery(BaseModel):
     # Strict recall surfaces (Claude Code hook, MCP) set this so the server
     # applies its configured ``recall_min_score`` floor without the caller
     # needing to know the value. Ignored when ``min_score`` is set explicitly.
+    final_min_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    engineering_project: str | None = None
     strict_recall: bool = Field(default=False, description="Apply the server's configured recall_min_score floor")
     # Context window expansion: when a top result has session_id+turn
     # metadata, also pull this many *adjacent* turns from the same

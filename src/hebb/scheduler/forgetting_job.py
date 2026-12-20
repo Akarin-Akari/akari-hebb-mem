@@ -32,10 +32,11 @@ DEFAULT_MIN_RETENTION_DAYS = 1.0
 
 # Per-region forgetting defaults for the built-in cortical partitions. A field
 # absent here (or a region absent here) falls back to the global ``Settings``
-# value. HIPPOCAMPUS is never swept, so it has no entry.
+# value. Working partitions are never swept.
 REGION_FORGET_DEFAULTS: dict[str, dict[str, float]] = {
     PartitionType.EPISODIC.value: {"half_life_days": 30.0, "k_importance": 1.0, "k_access": 1.0, "threshold": 0.3},
     PartitionType.SEMANTIC.value: {"half_life_days": 90.0, "k_importance": 3.0, "k_access": 1.5, "threshold": 0.3},
+    PartitionType.ENGINEERING.value: {"half_life_days": 30.0, "k_importance": 1.0, "k_access": 1.0, "threshold": 0.3},
     PartitionType.PROCEDURAL.value: {"half_life_days": 90.0, "k_importance": 3.0, "k_access": 1.5, "threshold": 0.3},
     PartitionType.PREFERENCE.value: {"half_life_days": 180.0, "k_importance": 4.0, "k_access": 1.5, "threshold": 0.3},
 }

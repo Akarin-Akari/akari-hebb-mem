@@ -339,3 +339,54 @@ def _drop_id(pending: list[str], mid: str) -> None:
         pending.remove(mid)
     except ValueError:
         pass
+
+
+@memory_cmd.command("history")
+@click.argument("file", required=False, type=click.Path())
+@click.option("--session", help="Trace observed turns in a session.")
+@click.option("--limit", default=30, type=click.IntRange(1, 500), show_default=True)
+def engineering_history(file: str | None, session: str | None, limit: int) -> None:
+    """List local engineering evidence for a changed FILE or a session in this Git project."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    from hebb.integrations.engineering import scope
+
+    if not file and not session:
+        raise click.UsageError("Specify a changed file or --session.")
+    cwd = Path.cwd()
+    project = scope(str(cwd)).get("engineering_project")
+    settings = load_settings()
+    if not project:
+        return
+    if settings.storage_type != "sqlite":
+        raise click.ClickException("Local Git project and SQLite workspace required.")
+    relative = None
+    if file:
+        root = next(p for p in (cwd, *cwd.parents) if (p / ".git").exists())
+        try:
+            relative = Path(file).resolve().relative_to(root).as_posix()
+        except ValueError as exc:
+            raise click.UsageError("File must be inside this Git project.") from exc
+    sql = """
+        SELECT metadata->>'host', metadata->>'session_id', metadata->>'turn', content
+        FROM memories
+        WHERE source='engineering' AND metadata->>'engineering_project' = ?
+        AND (? IS NULL OR metadata->>'session_id' = ?)
+        AND (? IS NULL OR EXISTS (
+            SELECT 1 FROM json_each(metadata,'$.events') e
+            WHERE e.value->>'op' IN ('edit','write') AND (
+                e.value->>'path' = ? OR ? IN (SELECT value FROM json_each(e.value,'$.paths'))
+            )
+        ))
+        ORDER BY created_at DESC LIMIT ?
+    """
+    try:
+        uri = Path(settings.db_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            rows = db.execute(sql, (project, session, session, relative, relative, relative, limit)).fetchall()
+    except sqlite3.Error as exc:
+        raise click.ClickException("Cannot read local engineering history.") from exc
+    for host, sid, turn, content in reversed(rows):
+        click.echo(f"[{host} {sid} #{turn}] {content}")

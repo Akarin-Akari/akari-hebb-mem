@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from hebb.config.settings import Settings
+from hebb.config.tracking import active_projects
 from hebb.embedding.base import EmbeddingProvider
 from hebb.models.memory import MemoryQuery, SearchResponse
 from hebb.retrieval.searcher import MemorySearcher
@@ -66,6 +67,10 @@ async def search_memories(
     # ``min_score`` on the request still wins.
     if query.strict_recall and "min_score" not in query.model_fields_set:
         updates["min_score"] = settings.recall_min_score
+    if query.strict_recall and "final_min_score" not in query.model_fields_set:
+        updates["final_min_score"] = settings.recall_final_min_score
+    if query.engineering_project and query.engineering_project not in active_projects(settings, query.engineering_project):
+        updates["engineering_project"] = None
     if updates:
         query = query.model_copy(update=updates)
     t0 = time.perf_counter()
@@ -80,6 +85,7 @@ async def search_memories(
             "top_k": query.top_k,
             "strict_recall": query.strict_recall,
             "min_score": query.min_score,
+            "final_min_score": query.final_min_score,
             "weights": {
                 "recency": query.weight_recency,
                 "importance": query.weight_importance,

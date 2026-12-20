@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException
 
 from hebb.config.settings import Settings
-from hebb.constants import PartitionType
+from hebb.constants import WORKING_PARTITIONS
 from hebb.embedding.base import EmbeddingProvider
 from hebb.graph.knowledge_graph import KnowledgeGraph
 from hebb.scheduler.consolidation_job import run_consolidation
@@ -143,7 +143,7 @@ async def trigger_forgetting(
     each candidate's ``expires_at`` is recomputed from its *current* access state
     (access_count / last_accessed_at / importance) before the cutoff test, so a
     memory that was recently strengthened by recall is not deleted on a stale
-    ``expires_at``. The HIPPOCAMPUS working-memory inbox is never swept — it is
+    ``expires_at``. Working-memory inboxes are never swept — they are
     drained by consolidation, not by TTL — matching the scheduler.
 
     Args:
@@ -163,7 +163,7 @@ async def trigger_forgetting(
     try:
         partitions = await partition_store.list()
         for partition in partitions:
-            if partition.id == PartitionType.HIPPOCAMPUS.value:
+            if partition.id in WORKING_PARTITIONS:
                 continue
             # Honor the per-partition forgetting policy, exactly like the scheduled
             # sweep — a disabled partition is left untouched.

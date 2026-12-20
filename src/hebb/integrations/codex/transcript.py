@@ -10,11 +10,15 @@ from typing import Any
 
 from hebb.ingest.noise import clean_user_input, is_greeting_only
 from hebb.integrations.claude_code.transcript import TurnSummary
+from hebb.integrations.engineering import CaptureScope, observe
 
 logger = logging.getLogger(__name__)
 
-_MAX_USER_LEN = 500
-_MAX_ASSISTANT_LEN = 800
+# Truncation limits (characters) for the stored summary — aligned with the
+# Claude Code and Antigravity pipelines (7500 / 2000). Truncated content is
+# lost forever, whereas generous capture is cheap under modern context budgets.
+_MAX_USER_LEN = 7500
+_MAX_ASSISTANT_LEN = 2000
 _MIN_USER_LEN = 10
 
 
@@ -32,6 +36,7 @@ def extract_last_turn(
     transcript_path: str | Path,
     *,
     last_assistant_message: str | None = None,
+    engineering_scope: CaptureScope | None = None,
 ) -> CodexTurn | None:
     """Extract the final user-to-assistant turn from a Codex rollout.
 
@@ -87,6 +92,9 @@ def extract_last_turn(
         mcps=_dedup(mcps),
         turn=turn_number,
     )
+    if engineering_scope and summary.turn is not None:
+        summary.observation = observe("codex", trailing, *engineering_scope)
+
     timestamp = user_record.get("timestamp")
     session_id, cwd = _session_meta(records)
     return CodexTurn(

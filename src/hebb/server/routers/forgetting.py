@@ -22,7 +22,7 @@ from hebb.config.settings import (
     PartitionForgettingOverride,
     Settings,
 )
-from hebb.constants import PartitionType
+from hebb.constants import WORKING_PARTITIONS
 from hebb.scheduler.forgetting_job import (
     compute_expires_at,
     resolve_forgetting_params,
@@ -143,7 +143,7 @@ def _entry(
     settings: Settings,
 ) -> PartitionForgettingEntry:
     """Build the config view for one partition from the live settings."""
-    swept = partition_id != PartitionType.HIPPOCAMPUS.value
+    swept = partition_id not in WORKING_PARTITIONS
     override = settings.forgetting_overrides.get(partition_id)
     resolved = resolve_forgetting_params(partition_id, settings)
     inherited = resolve_inherited_params(partition_id, settings)
@@ -159,7 +159,7 @@ def _entry(
             k_importance=resolved.k_importance,
             k_access=resolved.k_access,
             threshold=resolved.threshold,
-            # HIPPOCAMPUS is never swept regardless of any override.
+            # Working partitions are never swept regardless of any override.
             enabled=resolved.enabled and swept,
         ),
         inherited=EffectiveForgetting(
@@ -279,8 +279,8 @@ async def preview_forgetting(
     k_importance = params.k_importance if params.k_importance is not None else inherited.k_importance
     k_access = params.k_access if params.k_access is not None else inherited.k_access
     threshold = params.threshold if params.threshold is not None else inherited.threshold
-    # HIPPOCAMPUS is never swept; a disabled override forgets nothing.
-    swept = params.enabled and partition_id != PartitionType.HIPPOCAMPUS.value
+    # Working partitions are never swept; a disabled override forgets nothing.
+    swept = params.enabled and partition_id not in WORKING_PARTITIONS
 
     now = datetime.now(timezone.utc)
     memories = await memory_store.get_by_partition(partition_id)

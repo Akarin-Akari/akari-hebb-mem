@@ -42,7 +42,7 @@ def client(tmp_path: Path):
 
     with (
         patch("hebb.config.loader.find_config_file", return_value=config_path),
-        patch("hebb.embedding.factory.create_embedder", side_effect=_mock_create_embedder),
+        patch("hebb.server.app.create_embedder", side_effect=_mock_create_embedder),
     ):
         from hebb.server.app import create_app
 
@@ -52,9 +52,12 @@ def client(tmp_path: Path):
             yield c
 
 
-def _first_swept_partition(client: TestClient) -> str:
+def _writable_swept_partition(client: TestClient) -> str:
     cfg = client.get("/api/v1/admin/forgetting").json()
-    return next(p["id"] for p in cfg["partitions"] if p["swept"])
+    # System partitions are registered in arbitrary order. The engineering
+    # partition is swept too, but only the local observer may populate it.
+    assert any(p["id"] == "mem_episodic" and p["swept"] for p in cfg["partitions"])
+    return "mem_episodic"
 
 
 class TestForgettingConfig:
@@ -74,7 +77,7 @@ class TestForgettingConfig:
         assert hippo["effective"]["enabled"] is False
 
     def test_put_and_get_override(self, client: TestClient):
-        pid = _first_swept_partition(client)
+        pid = _writable_swept_partition(client)
         resp = client.put(f"/api/v1/admin/forgetting/{pid}", json={"half_life_days": 720.0, "enabled": True})
         assert resp.status_code == 200
         entry = resp.json()
@@ -93,7 +96,7 @@ class TestForgettingConfig:
         assert entry2["override"]["half_life_days"] == 720.0
 
     def test_disable_then_clear(self, client: TestClient):
-        pid = _first_swept_partition(client)
+        pid = _writable_swept_partition(client)
         client.put(f"/api/v1/admin/forgetting/{pid}", json={"enabled": False})
         cfg = client.get("/api/v1/admin/forgetting").json()
         entry = next(p for p in cfg["partitions"] if p["id"] == pid)
@@ -112,13 +115,27 @@ class TestForgettingConfig:
         assert resp.status_code == 404
 
     def test_put_rejects_out_of_range(self, client: TestClient):
-        pid = _first_swept_partition(client)
+        pid = _writable_swept_partition(client)
         # half_life_days must be > 0; threshold must be in (0, 1).
         assert client.put(f"/api/v1/admin/forgetting/{pid}", json={"half_life_days": -5}).status_code == 422
         assert client.put(f"/api/v1/admin/forgetting/{pid}", json={"threshold": 1.5}).status_code == 422
 
 
 class TestForgettingPreview:
+    @pytest.mark.parametrize(("partition", "swept"), [("mem_engineering", True), ("mem_engineering_pending", False)])
+    def test_engineering_sweep_and_write_boundary(self, client, partition, swept):
+        payload = {
+            "source": "engineering", "partition_id": partition,
+            "metadata": {"engineering_project": "repo"}, "content": "pytest",
+        }
+        response = client.post("/api/v1/memories", json=payload)
+        assert response.status_code == 422
+        assert "local observer" in response.json()["detail"]
+        preview = client.post(f"/api/v1/admin/forgetting/{partition}/preview", json={"enabled": True})
+        assert preview.status_code == 200
+        assert preview.json()["swept"] is swept
+
+
     def _make_memory(self, client: TestClient, partition_id: str) -> None:
         resp = client.post(
             "/api/v1/memories",
@@ -127,7 +144,7 @@ class TestForgettingPreview:
         assert resp.status_code in (200, 201)
 
     def test_preview_structure(self, client: TestClient):
-        pid = _first_swept_partition(client)
+        pid = _writable_swept_partition(client)
         self._make_memory(client, pid)
         resp = client.post(f"/api/v1/admin/forgetting/{pid}/preview", json={"enabled": True})
         assert resp.status_code == 200
@@ -139,7 +156,7 @@ class TestForgettingPreview:
         assert data["would_forget"] == 0
 
     def test_preview_disabled_forgets_nothing(self, client: TestClient):
-        pid = _first_swept_partition(client)
+        pid = _writable_swept_partition(client)
         self._make_memory(client, pid)
         resp = client.post(f"/api/v1/admin/forgetting/{pid}/preview", json={"enabled": False})
         data = resp.json()
@@ -160,11 +177,12 @@ class TestForgettingRecords:
 
     def test_manual_forget_records_a_run(self, client: TestClient):
         # Seed one memory so the sweep has a partition to scan.
-        pid = _first_swept_partition(client)
-        client.post(
+        pid = _writable_swept_partition(client)
+        created = client.post(
             "/api/v1/memories",
             json={"content": "record me", "partition_id": pid, "importance_score": 5.0},
         )
+        assert created.status_code == 201
         assert client.post("/api/v1/admin/forget").status_code == 200
 
         runs = client.get("/api/v1/admin/forgetting/runs").json()["runs"]

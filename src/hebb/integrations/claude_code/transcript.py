@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from hebb.ingest.noise import clean_user_input, is_greeting_only
+from hebb.integrations.engineering import CaptureScope, observe
 
 logger = logging.getLogger(__name__)
 
@@ -37,9 +38,12 @@ logger = logging.getLogger(__name__)
 # the fallback path when full parsing fails.
 _SUBSECOND_RE = re.compile(r"\.\d+")
 
-# Truncation limits (characters) for the stored summary.
-_MAX_USER_LEN = 500
-_MAX_ASSISTANT_LEN = 800
+# Truncation limits (characters) for the stored summary — aligned with the
+# Antigravity pipeline (7500 / 2000). Truncated content is lost forever and
+# forces downstream recall/consolidation to guess, whereas generous capture is
+# cheap under modern context budgets.
+_MAX_USER_LEN = 7500
+_MAX_ASSISTANT_LEN = 2000
 # Anything shorter than this *after* noise/code/html/base64 stripping is
 # treated as low-signal — too short to be worth a memory slot, even if
 # the assistant produced a long reply. Tuned to drop "fix it" / "thanks
@@ -60,6 +64,7 @@ class TurnSummary:
     # Stop hook stamp metadata.turn so successive Stop writes for one session
     # stay ordered and can anchor turn-window expansion. None if unknown.
     turn: int | None = None
+    observation: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -72,7 +77,7 @@ class TurnRecord:
     cwd: str | None = None
 
 
-def extract_last_turn(transcript_path: str | Path) -> TurnSummary | None:
+def extract_last_turn(transcript_path: str | Path, *, engineering_scope: CaptureScope | None = None) -> TurnSummary | None:
     """Extract the last user→assistant turn from a Claude Code JSONL transcript.
 
     Args:
@@ -119,7 +124,7 @@ def extract_last_turn(transcript_path: str | Path) -> TurnSummary | None:
     # tool_result carriers (role=user, no human text) are filtered by
     # ``_raw_user_text`` so they don't inflate the count.
     if last_user is not None:
-        anchor_idx = messages.index(last_user)
+        anchor_idx = next(i for i in reversed(range(len(messages))) if messages[i] is last_user)
         summary.turn = sum(1 for m in messages[: anchor_idx + 1] if m.get("type") == "user" and _raw_user_text(m)) - 1
 
     # --- User input ---
@@ -132,10 +137,13 @@ def extract_last_turn(transcript_path: str | Path) -> TurnSummary | None:
     # Also collect tools from *all* assistant messages in this turn
     # (between last_user and end of transcript).
     if last_user is not None:
-        user_idx = messages.index(last_user)
+        user_idx = anchor_idx
         for msg in messages[user_idx + 1 :]:
             if msg.get("type") == "assistant" and msg is not last_assistant:
                 _extract_assistant(msg, summary, text=False)
+
+    if engineering_scope and summary.turn is not None:
+        summary.observation = observe("claude", messages[anchor_idx + 1 :], *engineering_scope)
 
     # Deduplicate tool lists while preserving order.
     summary.tools = _dedup(summary.tools)

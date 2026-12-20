@@ -125,7 +125,7 @@ def config_path() -> None:
 # Sensitive config keys masked by `hebb config list` / `get`. Kept in sync with
 # the server side (server/routers/config.py SENSITIVE_KEYS): embedding_http_headers
 # carries a bearer token and pg_url embeds a password.
-_SENSITIVE_KEYS = ("llm_api_key", "pg_url", "embedding_api_key", "embedding_http_headers")
+_SENSITIVE_KEYS = ("llm_api_key", "observer_llm_api_key", "pg_url", "embedding_api_key", "embedding_http_headers")
 
 
 def _mask_pg_url(url: str) -> str:

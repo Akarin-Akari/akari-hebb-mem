@@ -19,9 +19,24 @@ from hebb.models.graph import (
 if TYPE_CHECKING:
     from hebb.storage.base import MemoryStore
 
-# Split a query into lowercase ASCII word tokens or 2+ char CJK sequences for tag matching.
+# Split text into lowercase ASCII word tokens or 2+ char CJK sequences for tag matching.
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,}")
 _CJK_STOP_RE = re.compile(r"[的了在是和与及或对把被从到于中为有这那个吗呢啊着过]")
+
+
+def _tag_tokens(text: str) -> list[str]:
+    """Tokenize a query or tag id/label consistently on both sides.
+
+    ASCII alphanumeric words are kept as-is; CJK runs are split on common
+    Chinese particles and segments shorter than 2 characters are dropped.
+    """
+    tokens: list[str] = []
+    for tok in _TOKEN_RE.findall(text.lower()):
+        if tok.isascii():
+            tokens.append(tok)
+        else:
+            tokens.extend(seg for seg in _CJK_STOP_RE.split(tok) if len(seg) >= 2)
+    return tokens
 
 
 class KnowledgeGraph:
@@ -255,13 +270,7 @@ class KnowledgeGraph:
         Returns:
             Matching tag nodes (deduplicated, in graph iteration order).
         """
-        raw_tokens = _TOKEN_RE.findall(query.lower())
-        query_tokens: list[str] = []
-        for tok in raw_tokens:
-            if tok.isascii():
-                query_tokens.append(tok)
-            else:
-                query_tokens.extend(seg for seg in _CJK_STOP_RE.split(tok) if len(seg) >= 2)
+        query_tokens = _tag_tokens(query)
         if not query_tokens:
             return []
 
@@ -269,7 +278,7 @@ class KnowledgeGraph:
         for node_id in self.graph.nodes:
             data = self.graph.nodes[node_id]
             label = str(data.get("label", ""))
-            tag_tokens = set(_TOKEN_RE.findall(str(node_id).lower())) | set(_TOKEN_RE.findall(label.lower()))
+            tag_tokens = set(_tag_tokens(str(node_id))) | set(_tag_tokens(label))
             if not tag_tokens:
                 continue
             matched = any(

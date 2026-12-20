@@ -38,7 +38,7 @@ async function loadList(root) {
     const list = await api.listPartitions();
     renderDistribution(root, list);
     container.innerHTML = list.map(p => {
-      const isHippocampus = p.id === 'mem_hippocampus';
+      const isInbox = ['mem_hippocampus', 'mem_engineering_pending'].includes(p.id);
       return `
       <div class="partition-card">
         <div class="partition-header">
@@ -51,7 +51,7 @@ async function loadList(root) {
             <div class="partition-meta text-sm text-muted">${t('memories.count', { n: p.memory_count })}</div>
           </div>
           <div class="partition-actions">
-            ${isHippocampus
+            ${isInbox
               ? `<div class="toggle on" style="opacity:0.4;cursor:not-allowed" title="${t('partitions.always_enabled')}"></div>`
               : `<div class="toggle ${p.enabled ? 'on' : ''}" data-id="${p.id}" data-enabled="${p.enabled}"></div>`
             }

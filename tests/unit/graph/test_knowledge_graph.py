@@ -87,3 +87,16 @@ class TestKnowledgeGraph:
         assert tag is not None
         assert "mem1" not in tag.memory_ids
         assert "mem2" in tag.memory_ids
+
+    def test_search_tags_matches_cjk_particles_consistently_on_both_sides(self, kg: KnowledgeGraph):
+        kg.add_tag("数据库与缓存的配置", "mem1", label="数据库与缓存的配置")
+        # Before side-symmetric _tag_tokens, 2-char CJK tokens ("缓存"/"配置") never matched
+        # a particle-joined tag because neither exact equality nor len>=3 substring held.
+        hits = kg.search_tags("缓存的配置")
+        assert [h.id for h in hits] == ["数据库与缓存的配置"]
+
+        hits_short = kg.search_tags("缓存")
+        assert [h.id for h in hits_short] == ["数据库与缓存的配置"]
+
+        hits_particle = kg.search_tags("数据库的优化")
+        assert [h.id for h in hits_particle] == ["数据库与缓存的配置"]

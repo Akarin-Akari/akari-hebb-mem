@@ -134,9 +134,9 @@ class LocalEmbedder:
         # mode at import time.
         from sentence_transformers import SentenceTransformer
 
-        from hebb.utils.device import mps_model_kwargs
+        from hebb.utils.device import device_model_kwargs
 
-        model_kwargs = mps_model_kwargs()
+        model_kwargs = device_model_kwargs()
         try:
             self._model = SentenceTransformer(load_target, model_kwargs=model_kwargs) if model_kwargs else SentenceTransformer(load_target)
         finally:

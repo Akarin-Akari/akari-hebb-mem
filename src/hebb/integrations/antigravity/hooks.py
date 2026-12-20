@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from hebb.constants import ENGINEERING_PARTITIONS
 from hebb.ingest.noise import strip_noise
 from hebb.integrations._project import detect_project_name
 from hebb.integrations.antigravity.akari_mem import search_akari_mem
@@ -27,6 +28,8 @@ from hebb.integrations.claude_code._client import read_hook_input
 from hebb.integrations.claude_code.recall import _is_current_session, _is_recall_worthy
 from hebb.integrations.claude_code.stop import _already_written
 from hebb.integrations.claude_code.transcript import format_turn_memory
+from hebb.integrations.engineering import scope, submission
+from hebb.retrieval.domains import recall_budget
 from hebb.utils.audit_log import summarize_hits, write_audit_event
 from hebb.utils.service import resolve_base_url
 
@@ -34,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 _PARTITION = "mem_hippocampus"
 _LONG_TERM_PARTITIONS = ["mem_semantic", "mem_episodic", "mem_preference", "mem_procedural"]
-_RECALL_PARTITIONS = [*_LONG_TERM_PARTITIONS, _PARTITION]
+_RECALL_PARTITIONS = [*_LONG_TERM_PARTITIONS, _PARTITION, *ENGINEERING_PARTITIONS]
 _STARTUP_PARTITIONS = ["mem_preference", "mem_procedural"]
 _STATE_FILE = Path("/tmp/hebb-agy-recall-state.json")
 _MAX_STATE_ENTRIES = 100
@@ -195,6 +198,7 @@ def _fetch_scoped_pair(
     current_session_id: str,
     partition_ids: list[str],
     top_k: int = 8,
+    cwd: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return ``(raw_results, cross_session_results)`` from curated long-term partitions."""
     resp = client.post(
@@ -204,6 +208,7 @@ def _fetch_scoped_pair(
             "partition_ids": partition_ids,
             "top_k": top_k,
             "strict_recall": True,
+            **scope(cwd),
         },
     )
     resp.raise_for_status()
@@ -363,7 +368,7 @@ def _merge_federated_candidates(
     return merged[:max_total]
 
 
-def _run_observed_recall(prompt: str, context: str, conversation_id: str) -> dict[str, Any]:
+def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: str | None = None) -> dict[str, Any]:
     """Two-stage observer recall: domain rewrite -> federated search & domain gate -> judge filter."""
     raw_preview = prompt[:120]
     client = _fast_client(timeout=11.0)
@@ -389,7 +394,8 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str) -> dic
         search_query = rw.query[:_MAX_QUERY_LEN]
         with ThreadPoolExecutor(max_workers=2) as pool_exec:
             hebb_fut = pool_exec.submit(
-                _fetch_scoped_pair, client, search_query, conversation_id, _RECALL_PARTITIONS
+                _fetch_scoped_pair, client, search_query, conversation_id, _RECALL_PARTITIONS, 8,
+                cwd if recall_budget(prompt)[2] else None,
             )
             akari_fut = pool_exec.submit(
                 search_akari_mem,
@@ -529,7 +535,7 @@ def handle_pre_invocation() -> None:
 
     transcript_path = str(hook_input.get("transcriptPath") or "")
     context = extract_recent_context(transcript_path, max_turns=2, current_prompt=prompt)
-    _emit_json(_run_observed_recall(prompt=prompt, context=context, conversation_id=conversation_id))
+    _emit_json(_run_observed_recall(prompt=prompt, context=context, conversation_id=conversation_id, cwd=_resolve_cwd(hook_input)))
 
 
 def _log_stop(conversation_id: str, decision: str, **extra: Any) -> None:
@@ -560,7 +566,7 @@ def handle_stop() -> None:
         _emit_json({})
         return
 
-    summary = extract_last_turn(transcript_path)
+    summary = extract_last_turn(transcript_path, **scope(_resolve_cwd(hook_input), capture=True))
     if summary is None or not summary.user_input:
         _log_stop(conversation_id, "skipped_empty_or_short", reason=reason)
         _emit_json({})
@@ -580,11 +586,15 @@ def handle_stop() -> None:
         "tools": summary.tools,
         "mcps": summary.mcps,
     }
+    evidence = submission(client, summary.observation)
+    capture_project = summary.observation.get("project") if evidence else None
+    if capture_project:
+        metadata["capture_project"] = capture_project
     if summary.turn is not None:
         metadata["turn"] = summary.turn
 
     try:
-        if summary.turn is not None and _already_written(client, conversation_id, summary.turn):
+        if summary.turn is not None and _already_written(client, conversation_id, summary.turn, "hook:antigravity-stop", capture_project):
             _log_stop(conversation_id, "skipped_duplicate", turn=summary.turn)
             _emit_json({})
             return
@@ -596,6 +606,7 @@ def handle_stop() -> None:
                 "importance_score": 4.0,
                 "tags": tags,
                 "metadata": metadata,
+                **evidence,
                 "source": "hook:antigravity-stop",
             },
         )
