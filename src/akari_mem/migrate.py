@@ -71,7 +71,9 @@ def migrate_from_claude_mem(store, db_path: str = CLAUDE_MEM_DB):
 if __name__ == "__main__":
     import sys
     sys.path.insert(0, os.environ.get("AKARI_MEM_LIBS", r"F:\python-libs"))
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    _src_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _src_root not in sys.path:
+        sys.path.insert(0, _src_root)
 
     from akari_mem.store import MemoryStore
     from akari_mem.embeddings import create_provider

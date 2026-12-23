@@ -79,6 +79,7 @@ def setup():
     if extra_lib and os.path.isdir(extra_lib) and extra_lib not in sys.path:
         sys.path.append(extra_lib)
 
-    # Project root on path
-    if _PROJECT_ROOT not in sys.path:
-        sys.path.insert(0, _PROJECT_ROOT)
+    # Package parent directory (`src/`) on path so `import akari_mem.*` resolves directly
+    _src_root = os.path.dirname(_PROJECT_ROOT)
+    if _src_root not in sys.path:
+        sys.path.insert(0, _src_root)

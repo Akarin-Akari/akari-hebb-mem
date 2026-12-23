@@ -11,7 +11,9 @@ import sys, os, json, sqlite3
 
 # Setup paths via env_loader
 _project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, _project_root)
+_src_root = os.path.dirname(_project_root)
+if _src_root not in sys.path:
+    sys.path.insert(0, _src_root)
 from akari_mem.env_loader import setup, resolve_config
 setup()
 

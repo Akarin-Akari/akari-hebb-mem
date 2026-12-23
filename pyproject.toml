@@ -41,7 +41,7 @@ dependencies = [
     "httpx>=0.27.0",
     "PyJWT>=2.8.0",
     "networkx>=3.1",
-    "mcp>=1.0.0",
+    "mcp>=1.0.0,<2",
     # Repairs malformed LLM JSON (doubled braces, truncation, trailing commas).
     # Pure-Python, MIT, no mandatory transitive deps.
     "json-repair>=0.30.0",
@@ -111,6 +111,12 @@ ignore = ["E501"]
 # __init__.py files re-export names and may keep side-effect imports in a
 # fixed order — exempt them from unused-import and import-sort rules.
 "__init__.py" = ["F401", "I001"]
+# Vendored akari_mem entrypoints intentionally configure OS fd redirection,
+# DLL preloading, and sys.path before module imports.
+"src/akari_mem/api_server.py" = ["E402"]
+"src/akari_mem/server.py" = ["E402"]
+"src/akari_mem/hooks/*.py" = ["E402"]
+"src/akari_mem/migrate.py" = ["E402"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -159,6 +165,11 @@ module = [
     "networkx",
     "networkx.*",
     "sqlite_vec",
+    "jieba",
+    "onnxruntime",
+    "fastembed",
+    "chromadb",
+    "chromadb.*",
 ]
 ignore_missing_imports = true
 
