@@ -51,8 +51,9 @@ import logging
 
 # Load .env and setup paths
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-if _PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, _PROJECT_ROOT)
+_SRC_ROOT = os.path.dirname(_PROJECT_ROOT)
+if _SRC_ROOT not in sys.path:
+    sys.path.insert(0, _SRC_ROOT)
 
 from akari_mem.env_loader import setup, resolve_config  # noqa: E402
 setup()
