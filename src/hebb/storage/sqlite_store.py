@@ -16,6 +16,7 @@ import numpy as np
 from hebb.constants import ENGINEERING_PARTITIONS, SYSTEM_PARTITIONS
 from hebb.models.memory import Memory, MemoryCreate, MemoryMetadata, MemoryUpdate
 from hebb.retrieval.fts_query import build_fts_query, format_fts_term, tokenize_fts_text
+from hebb.storage.turns import turn_receipt
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ class SQLiteMemoryStore:
         # no coroutine can commit another coroutine's half-finished transaction
         # (audit write F1/F2). Reads are not locked.
         self._write_lock = asyncio.Lock()
+        self._embedding_owner: asyncio.Task[Any] | None = None
         # Declared vec0 embedding width, read lazily from the schema and cached.
         # ``None`` means the dimension is unknown (e.g. the regular-table
         # fallback when vec0 is unavailable), in which case the guard is skipped.
@@ -111,9 +113,14 @@ class SQLiteMemoryStore:
         self._vec_dim_loaded = True
         return self._vec_dim
 
+    async def _has_embeddings(self) -> bool:
+        """Return whether the ``memory_embeddings`` table exists in SQLite."""
+        cursor = await self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'memory_embeddings'")
+        return await cursor.fetchone() is not None
+
     async def normalized_vectors(self, ids: _List[str]) -> dict[str, np.ndarray]:
         """Read stored unit vectors in one batch for recall diversity."""
-        if not ids:
+        if not ids or not await self._has_embeddings():
             return {}
         marks = ",".join("?" for _ in ids)
         cursor = await self.db.execute(
@@ -126,6 +133,49 @@ class SQLiteMemoryStore:
             if norm > 0:
                 vectors[mid] = vector / norm
         return vectors
+
+    async def seen_turns(self) -> set[tuple[str, str, int]]:
+        """Return all ``(host, session_id, turn)`` receipts recorded in ``seen_turns``."""
+        cursor = await self.db.execute("SELECT host, session_id, turn FROM seen_turns")
+        rows = await cursor.fetchall()
+        return {(row[0], row[1], row[2]) for row in rows}
+
+    async def has_seen_turn(self, host: str, session_id: str, turn: int) -> bool:
+        """Check whether a ``(host, session_id, turn)`` receipt has been recorded.
+
+        Args:
+            host: Agent host identifier (e.g. ``"codex"``, ``"claude_code"``).
+            session_id: Session identifier from the transcript.
+            turn: Turn index within the session.
+
+        Returns:
+            ``True`` if the turn receipt exists in ``seen_turns``, else ``False``.
+        """
+        cursor = await self.db.execute(
+            "SELECT 1 FROM seen_turns WHERE host = ? AND session_id = ? AND turn = ? LIMIT 1",
+            (host, session_id, turn),
+        )
+        return await cursor.fetchone() is not None
+
+    async def record_seen_turn(self, host: str, session_id: str, turn: int) -> None:
+        """Record a ``(host, session_id, turn)`` receipt idempotently.
+
+        Args:
+            host: Agent host identifier.
+            session_id: Session identifier.
+            turn: Turn index within the session.
+        """
+        async with self._write_lock:
+            await self._begin()
+            try:
+                await self.db.execute(
+                    "INSERT OR IGNORE INTO seen_turns (host, session_id, turn) VALUES (?, ?, ?)",
+                    (host, session_id, turn),
+                )
+                await self.db.commit()
+            except BaseException:
+                await self.db.rollback()
+                raise
 
     async def create(self, data: MemoryCreate, embedding: _List[float] | None = None) -> Memory:
         observation = getattr(data.metadata, "observation_id", None) if data.source == "engineering" else None
@@ -160,6 +210,11 @@ class SQLiteMemoryStore:
                     )
                     previous = await cursor.fetchone()
                     if previous:
+                        if receipt := turn_receipt(data):
+                            await self.db.execute(
+                                "INSERT OR IGNORE INTO seen_turns (host, session_id, turn) VALUES (?, ?, ?)",
+                                receipt,
+                            )
                         await self.db.commit()
                         return _row_to_memory(previous)
                 await self.db.execute(
@@ -180,6 +235,11 @@ class SQLiteMemoryStore:
                         now,
                     ),
                 )
+                if receipt := turn_receipt(data):
+                    await self.db.execute(
+                        "INSERT OR IGNORE INTO seen_turns (host, session_id, turn) VALUES (?, ?, ?)",
+                        receipt,
+                    )
                 if vec_bytes is not None:
                     await self.db.execute(
                         "INSERT INTO memory_embeddings (memory_id, partition_id, embedding) VALUES (?, ?, ?)",
@@ -242,11 +302,9 @@ class SQLiteMemoryStore:
 
         return memories, total
 
-    async def update(self, memory_id: str, data: MemoryUpdate) -> Memory | None:
-        existing = await self.get(memory_id)
-        if not existing:
-            return None
-
+    async def update(
+        self, memory_id: str, data: MemoryUpdate, *, embedding: _List[float] | None = None
+    ) -> Memory | None:
         updates: _List[str] = []
         params: _List[Any] = []
         if data.content is not None:
@@ -262,8 +320,8 @@ class SQLiteMemoryStore:
             updates.append("metadata = ?")
             params.append(json.dumps(data.metadata.model_dump(exclude_none=True)))
 
-        if not updates:
-            return existing
+        if not updates and embedding is None:
+            return await self.get(memory_id)
 
         updates.append("updated_at = ?")
         params.append(_now_iso())
@@ -272,6 +330,10 @@ class SQLiteMemoryStore:
         async with self._write_lock:
             await self._begin()
             try:
+                existing = await self.get(memory_id)
+                if not existing:
+                    await self.db.rollback()
+                    return None
                 await self.db.execute(
                     f"UPDATE memories SET {', '.join(updates)} WHERE id = ?",
                     params,
@@ -285,6 +347,12 @@ class SQLiteMemoryStore:
                         "INSERT INTO memory_fts (memory_id, partition_id, content) VALUES (?, ?, ?)",
                         (memory_id, existing.partition_id, tokenize_fts_text(new_content, new_tags)),
                     )
+                if embedding is not None:
+                    self._embedding_owner = asyncio.current_task()
+                    try:
+                        await self.update_embedding(memory_id, embedding)
+                    finally:
+                        self._embedding_owner = None
                 await self.db.commit()
             except BaseException:
                 await self.db.rollback()
@@ -300,7 +368,8 @@ class SQLiteMemoryStore:
                     (memory_id,),
                 )
                 deleted = cursor.rowcount > 0
-                await self.db.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,))
+                if await self._has_embeddings():
+                    await self.db.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,))
                 await self.db.execute("DELETE FROM memory_fts WHERE memory_id = ?", (memory_id,))
                 await self.db.commit()
             except BaseException:
@@ -642,10 +711,11 @@ class SQLiteMemoryStore:
                     return []
 
                 placeholders = ",".join("?" * len(expired_ids))
-                await self.db.execute(
-                    f"DELETE FROM memory_embeddings WHERE memory_id IN ({placeholders})",
-                    expired_ids,
-                )
+                if await self._has_embeddings():
+                    await self.db.execute(
+                        f"DELETE FROM memory_embeddings WHERE memory_id IN ({placeholders})",
+                        expired_ids,
+                    )
                 await self.db.execute(
                     f"DELETE FROM memory_fts WHERE memory_id IN ({placeholders})",
                     expired_ids,
@@ -695,32 +765,36 @@ class SQLiteMemoryStore:
                 raise
 
     async def update_embedding(self, memory_id: str, embedding: _List[float]) -> None:
+        """Join only the calling task's content update, never a concurrent writer."""
+        if asyncio.current_task() is self._embedding_owner:
+            await self._replace_embedding(memory_id, embedding)
+            return
         if not embedding:
             return
-        expected = await self._get_vec_dim()
-        if expected is not None and len(embedding) != expected:
-            raise EmbeddingDimensionError(f"embedding length {len(embedding)} does not match vec0 width {expected}")
-        vec_bytes = np.array(embedding, dtype=np.float32).tobytes()
         async with self._write_lock:
             await self._begin()
             try:
-                # Read partition_id from the memories row so the vec0 index keeps
-                # the metadata column in sync with the parent record.
-                cursor = await self.db.execute("SELECT partition_id FROM memories WHERE id = ?", (memory_id,))
-                row = await cursor.fetchone()
-                if row is None:
-                    await self.db.commit()
-                    return
-                partition_id = row["partition_id"]
-                await self.db.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,))
-                await self.db.execute(
-                    "INSERT INTO memory_embeddings (memory_id, partition_id, embedding) VALUES (?, ?, ?)",
-                    (memory_id, partition_id, vec_bytes),
-                )
+                await self._replace_embedding(memory_id, embedding)
                 await self.db.commit()
             except BaseException:
                 await self.db.rollback()
                 raise
+
+    async def _replace_embedding(self, memory_id: str, embedding: _List[float]) -> None:
+        if not embedding:
+            if await self._has_embeddings():
+                await self.db.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,))
+            return
+        expected = await self._get_vec_dim()
+        if expected is not None and len(embedding) != expected:
+            raise EmbeddingDimensionError(f"embedding length {len(embedding)} does not match vec0 width {expected}")
+        vec_bytes = np.asarray(embedding, dtype=np.float32).tobytes()
+        await self.db.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,))
+        await self.db.execute(
+            "INSERT INTO memory_embeddings (memory_id, partition_id, embedding) "
+            "SELECT id, partition_id, ? FROM memories WHERE id = ?",
+            (vec_bytes, memory_id),
+        )
 
     async def update_expiry(self, memory_id: str, expires_at: str) -> None:
         async with self._write_lock:

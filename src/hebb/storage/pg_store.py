@@ -16,6 +16,7 @@ from hebb.constants import (
 )
 from hebb.models.memory import Memory, MemoryCreate, MemoryMetadata, MemoryUpdate
 from hebb.models.partition import Partition, PartitionCreate, PartitionUpdate
+from hebb.storage.turns import turn_receipt
 
 # See `hebb.storage.base` — alias the builtin so annotations don't resolve
 # to the `list` method defined on these classes.
@@ -63,15 +64,62 @@ class PGMemoryStore:
     def __init__(self, pool: asyncpg.Pool) -> None:
         self.pool = pool
 
-    async def create(self, data: MemoryCreate, embedding: _List[float] | None = None) -> Memory:
-        memory_id = str(uuid.uuid4())
-        now = _utcnow()
+    async def seen_turns(self) -> set[tuple[str, str, int]]:
+        """Return all ``(host, session_id, turn)`` receipts recorded in ``seen_turns``."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT host, session_id, turn FROM seen_turns")
+        return {(row[0], row[1], row[2]) for row in rows}
+
+    async def has_seen_turn(self, host: str, session_id: str, turn: int) -> bool:
+        """Check whether a ``(host, session_id, turn)`` receipt has been recorded.
+
+        Args:
+            host: Agent host identifier.
+            session_id: Session identifier.
+            turn: Turn index within the session.
+
+        Returns:
+            ``True`` if the turn receipt exists in ``seen_turns``, else ``False``.
+        """
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT 1 FROM seen_turns WHERE host = $1 AND session_id = $2 AND turn = $3 LIMIT 1",
+                host,
+                session_id,
+                turn,
+            )
+        return row is not None
+
+    async def record_seen_turn(self, host: str, session_id: str, turn: int) -> None:
+        """Record a ``(host, session_id, turn)`` receipt idempotently.
+
+        Args:
+            host: Agent host identifier.
+            session_id: Session identifier.
+            turn: Turn index within the session.
+        """
         async with self.pool.acquire() as conn:
             await conn.execute(
+                "INSERT INTO seen_turns (host, session_id, turn) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                host,
+                session_id,
+                turn,
+            )
+
+    async def create(self, data: MemoryCreate, embedding: _List[float] | None = None) -> Memory:
+        if data.source in {"consolidation", "hook:stop", "hook:codex-stop", "hook:antigravity-stop"}:
+            # Retry identity includes all facts, so independent turns remain distinct.
+            key = json.dumps(data.model_dump(mode="json", exclude_none=True), sort_keys=True)
+            memory_id = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+        else:
+            memory_id = str(uuid.uuid4())
+        now = _utcnow()
+        async with self.pool.acquire() as conn, conn.transaction():
+            inserted = await conn.execute(
                 """INSERT INTO memories
                    (id, partition_id, content, importance_score, tags, metadata, source,
                     created_at, updated_at, last_accessed_at, access_count)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0)""",
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0) ON CONFLICT (id) DO NOTHING""",
                 memory_id,
                 data.partition_id,
                 data.content,
@@ -83,7 +131,12 @@ class PGMemoryStore:
                 now,
                 now,
             )
-            if embedding:
+            if receipt := turn_receipt(data):
+                await conn.execute(
+                    "INSERT INTO seen_turns (host, session_id, turn) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                    *receipt,
+                )
+            if embedding and inserted != "INSERT 0 0":
                 pgvec = _to_pgvector(embedding)
                 await conn.execute(
                     "INSERT INTO memory_embeddings (memory_id, embedding) VALUES ($1, $2)",
@@ -136,11 +189,9 @@ class PGMemoryStore:
         memories = [_record_to_memory(r) for r in rows]
         return memories, total or 0
 
-    async def update(self, memory_id: str, data: MemoryUpdate) -> Memory | None:
-        existing = await self.get(memory_id)
-        if not existing:
-            return None
-
+    async def update(
+        self, memory_id: str, data: MemoryUpdate, *, embedding: _List[float] | None = None
+    ) -> Memory | None:
         sets: _List[str] = []
         params: _List[Any] = []
         idx = 1
@@ -162,8 +213,8 @@ class PGMemoryStore:
             params.append(json.dumps(data.metadata.model_dump(exclude_none=True)))
             idx += 1
 
-        if not sets:
-            return existing
+        if not sets and embedding is None:
+            return await self.get(memory_id)
 
         sets.append(f"updated_at = ${idx}")
         params.append(_utcnow())
@@ -172,12 +223,23 @@ class PGMemoryStore:
         params.append(memory_id)
         set_clause = ", ".join(sets)
 
-        async with self.pool.acquire() as conn:
-            await conn.execute(
-                f"UPDATE memories SET {set_clause} WHERE id = ${idx}",
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                f"UPDATE memories SET {set_clause} WHERE id = ${idx} RETURNING *",
                 *params,
             )
-        return await self.get(memory_id)
+            if row is None:
+                return None
+            if embedding:
+                await conn.execute(
+                    "INSERT INTO memory_embeddings (memory_id, embedding) VALUES ($1, $2) "
+                    "ON CONFLICT (memory_id) DO UPDATE SET embedding = EXCLUDED.embedding",
+                    memory_id,
+                    _to_pgvector(embedding),
+                )
+            elif embedding is not None:
+                await conn.execute("DELETE FROM memory_embeddings WHERE memory_id = $1", memory_id)
+            return _record_to_memory(row)
 
     async def delete(self, memory_id: str) -> bool:
         async with self.pool.acquire() as conn:

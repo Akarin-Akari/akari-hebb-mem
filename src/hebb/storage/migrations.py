@@ -50,6 +50,10 @@ async def get_connection(db_path: str, *, load_vec: bool = True) -> aiosqlite.Co
     await db.execute("PRAGMA journal_mode=WAL")
     await db.execute("PRAGMA foreign_keys=ON")
 
+    # Even in keyword-only mode deletes must clean up previously indexed vectors.
+    if not load_vec:
+        existing = await db.execute("SELECT 1 FROM sqlite_master WHERE name='memory_embeddings'")
+        load_vec = await existing.fetchone() is not None
     if load_vec:
         try:
             import sqlite_vec
@@ -232,6 +236,13 @@ async def initialize_schema(
             is_system   INTEGER NOT NULL DEFAULT 0,
             created_at  TEXT NOT NULL DEFAULT (datetime('now')),
             updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS seen_turns (
+            host       TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            turn       INTEGER NOT NULL,
+            PRIMARY KEY (host, session_id, turn)
         );
 
         CREATE TABLE IF NOT EXISTS memories (

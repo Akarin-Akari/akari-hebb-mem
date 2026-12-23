@@ -68,8 +68,8 @@ async def list_sessions(
 ) -> list[AgentSessionOut]:
     """List local Codex and Claude Code sessions with sync status."""
     sessions = session_sync.discover_sessions(host=host, limit=limit)
-    existing = await _existing_turn_keys(store)
-    return [_session_out(session, existing) for session in sessions]
+    existing, loaded_receipts = await _existing_turn_keys(store)
+    return [await _session_out(store, session, existing, loaded_receipts=loaded_receipts) for session in sessions]
 
 
 @router.post("/sync", response_model=AgentSyncResponse)
@@ -84,14 +84,21 @@ async def sync_sessions(
         wanted = set(request.ids)
         sessions = [session for session in sessions if session.id in wanted]
 
-    existing = await _existing_turn_keys(store)
+    existing, loaded_receipts = await _existing_turn_keys(store)
     items: list[AgentSyncItem] = []
     pending: list[tuple[session_sync.AgentSession, session_sync.AgentTurn, MemoryCreate]] = []
 
     for session in sessions:
         skipped = 0
         for turn in session.turns:
-            if _has_existing(existing, session.host, session.session_id, turn.turn):
+            if await _has_existing(
+                store,
+                existing,
+                session.host,
+                session.session_id,
+                turn.turn,
+                loaded_receipts=loaded_receipts,
+            ):
                 skipped += 1
                 continue
             pending.append((session, turn, session_sync.to_memory_create(session, turn)))
@@ -132,9 +139,13 @@ async def sync_sessions(
     return _response(items, dry_run=False)
 
 
-async def _existing_turn_keys(store: MemoryStore) -> set[tuple[str, str, int]]:
+async def _existing_turn_keys(store: MemoryStore) -> tuple[set[tuple[str, str, int]], bool]:
     memories = await store.get_by_partition(session_sync.HIPPOCAMPUS_PARTITION)
     keys: set[tuple[str, str, int]] = set()
+    loaded_receipts = False
+    if read_receipts := getattr(store, "seen_turns", None):
+        keys.update(await read_receipts())
+        loaded_receipts = True
     for memory in memories:
         meta = _metadata_dict(memory)
         session_id = meta.get("session_id")
@@ -143,22 +154,53 @@ async def _existing_turn_keys(store: MemoryStore) -> set[tuple[str, str, int]]:
             continue
         host = meta.get("host")
         keys.add(session_sync.turn_key(host if isinstance(host, str) else _UNKNOWN_HOST, session_id, turn))
-    return keys
+    return keys, loaded_receipts
 
 
 def _metadata_dict(memory: Memory) -> dict[str, object]:
     return memory.metadata.model_dump(exclude_none=True)
 
 
-def _has_existing(keys: set[tuple[str, str, int]], host: str, session_id: str, turn: int) -> bool:
-    return (
+async def _has_existing(
+    store: MemoryStore,
+    keys: set[tuple[str, str, int]],
+    host: str,
+    session_id: str,
+    turn: int,
+    *,
+    loaded_receipts: bool,
+) -> bool:
+    if (
         session_sync.turn_key(host, session_id, turn) in keys
         or session_sync.turn_key(_UNKNOWN_HOST, session_id, turn) in keys
-    )
+    ):
+        return True
+    if not loaded_receipts:
+        check_seen = getattr(store, "has_seen_turn", None)
+        if check_seen is not None and await check_seen(host, session_id, turn):
+            keys.add(session_sync.turn_key(host, session_id, turn))
+            return True
+    return False
 
 
-def _session_out(session: session_sync.AgentSession, existing: set[tuple[str, str, int]]) -> AgentSessionOut:
-    synced = sum(1 for turn in session.turns if _has_existing(existing, session.host, session.session_id, turn.turn))
+async def _session_out(
+    store: MemoryStore,
+    session: session_sync.AgentSession,
+    existing: set[tuple[str, str, int]],
+    *,
+    loaded_receipts: bool,
+) -> AgentSessionOut:
+    synced = 0
+    for turn in session.turns:
+        if await _has_existing(
+            store,
+            existing,
+            session.host,
+            session.session_id,
+            turn.turn,
+            loaded_receipts=loaded_receipts,
+        ):
+            synced += 1
     return AgentSessionOut(
         id=session.id,
         host=session.host,

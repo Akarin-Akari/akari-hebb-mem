@@ -527,12 +527,9 @@ class ConsolidationAgent:
         if not content.strip():
             # Never overwrite a real memory with empty/whitespace content.
             return
-        updated = await self.memory_store.update(conflict_id, MemoryUpdate(content=content))
-        if updated is None:
-            return
-        # Re-embed so the vector matches the updated text.
+        # Compute embedding first so an embedder failure never leaves stale vectors behind.
         embedding = await self.embedder.embed(content)
-        await self.memory_store.update_embedding(conflict_id, embedding)
+        await self.memory_store.update(conflict_id, MemoryUpdate(content=content), embedding=embedding)
 
     async def consolidate_batch(
         self,
