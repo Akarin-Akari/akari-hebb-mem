@@ -687,4 +687,3 @@ async def test_searcher_scoped_groups_path_prefers_embed_query(
     )
     assert len(response.results) == 1
     assert embedder.calls == ["embed_query:debug pytest traceback"]
-

@@ -109,16 +109,12 @@ class KnowledgeEmbedder(EmbeddingProvider):
         if not isinstance(payload, list):
             raise ValueError(f"Invalid /embed response: expected list of vectors, got {type(payload).__name__}")
         if len(payload) != expected_count:
-            raise ValueError(
-                f"Embedding count mismatch: expected {expected_count} vectors, got {len(payload)}"
-            )
+            raise ValueError(f"Embedding count mismatch: expected {expected_count} vectors, got {len(payload)}")
 
         vectors: list[list[float]] = []
         for idx, raw_vec in enumerate(payload):
             if not isinstance(raw_vec, list):
-                raise ValueError(
-                    f"Invalid /embed vector at index {idx}: expected list, got {type(raw_vec).__name__}"
-                )
+                raise ValueError(f"Invalid /embed vector at index {idx}: expected list, got {type(raw_vec).__name__}")
             if len(raw_vec) != self.dimension:
                 raise ValueError(
                     f"Embedding dimension mismatch at index {idx}: expected {self.dimension}, got {len(raw_vec)}"
