@@ -85,9 +85,7 @@ def test_env_loader_respects_custom_config_and_defaults_to_ahm_home(
     assert loaded["embedding"]["cache_dir"] == str(tmp_path / "hf_cache")
 
 
-def test_env_loader_akari_model_cache_and_data_dir_env(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_env_loader_akari_model_cache_and_data_dir_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from akari_mem.env_loader import load_dotenv, resolve_config
 
     kb_home = tmp_path / "kb"
@@ -188,9 +186,7 @@ def test_search_rows_preserves_list_interface_and_mode() -> None:
     assert empty_rows.degraded == "vector-unavailable"
 
 
-def test_daemon_client_default_port_and_header_propagation(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_daemon_client_default_port_and_header_propagation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from akari_mem.daemon_client import DEFAULT_PORT, DaemonClient, SearchRows
 
     assert DEFAULT_PORT == 37801
@@ -374,7 +370,15 @@ def _seed_sqlite_db(db_path: Path) -> None:
         conn.execute(
             "INSERT INTO memories (title, text, tags, project, source, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("Hot Backup Note", "Verify WAL snapshot integrity", "backup,test", "proj-a", "test", "2026-01-01", "2026-01-01"),
+            (
+                "Hot Backup Note",
+                "Verify WAL snapshot integrity",
+                "backup,test",
+                "proj-a",
+                "test",
+                "2026-01-01",
+                "2026-01-01",
+            ),
         )
         conn.commit()
     finally:
@@ -852,7 +856,15 @@ def test_user_prompt_hook_and_api_server_share_kb_home_config_and_readonly_db(
         conn.execute(
             "INSERT INTO memories (title, text, tags, project, source, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("Unified Config Note", "Deployment playbook for kubernetes", "k8s", "infra", "test", "2026-01-01", "2026-01-01"),
+            (
+                "Unified Config Note",
+                "Deployment playbook for kubernetes",
+                "k8s",
+                "infra",
+                "test",
+                "2026-01-01",
+                "2026-01-01",
+            ),
         )
         conn.execute(
             "INSERT INTO memories_fts (rowid, title, text, tags) VALUES (1, ?, ?, ?)",

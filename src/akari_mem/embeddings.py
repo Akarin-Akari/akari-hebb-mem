@@ -59,9 +59,7 @@ def _resolve_hf_snapshot(model_name: str, cache_dir: str | None) -> str:
         os.path.join(cache_dir, "hub", repo_dir, "snapshots"),
     ):
         if os.path.isdir(snap_root):
-            snaps = sorted(
-                d for d in os.listdir(snap_root) if os.path.isdir(os.path.join(snap_root, d))
-            )
+            snaps = sorted(d for d in os.listdir(snap_root) if os.path.isdir(os.path.join(snap_root, d)))
             for d in reversed(snaps):
                 cand = os.path.join(snap_root, d)
                 if os.path.exists(os.path.join(cand, "config.json")) and (
@@ -84,13 +82,11 @@ class EmbeddingProvider(ABC):
 
     @property
     @abstractmethod
-    def dimension(self) -> int:
-        ...
+    def dimension(self) -> int: ...
 
     @property
     @abstractmethod
-    def model_name(self) -> str:
-        ...
+    def model_name(self) -> str: ...
 
 
 class LocalEmbeddingProvider(EmbeddingProvider):
@@ -177,8 +173,7 @@ class LocalEmbeddingProvider(EmbeddingProvider):
                 from sentence_transformers import SentenceTransformer
             except ImportError:
                 raise RuntimeError(
-                    "sentence-transformers not installed. "
-                    "Run: uv pip install torch sentence-transformers"
+                    "sentence-transformers not installed. Run: uv pip install torch sentence-transformers"
                 )
             try:
                 import torch
@@ -234,9 +229,7 @@ class LocalEmbeddingProvider(EmbeddingProvider):
         with self._lock:
             if self._model is None:
                 return
-            logger.info(
-                f"Unloading LocalEmbeddingProvider ({self._model_name}) to free Unified Memory/VRAM..."
-            )
+            logger.info(f"Unloading LocalEmbeddingProvider ({self._model_name}) to free Unified Memory/VRAM...")
             self._model = None
         gc.collect()
         try:
@@ -401,16 +394,12 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
         onnx_dir = os.path.join(self._model_path, "onnx")
         onnx_file = os.path.join(onnx_dir, "model.onnx")
         if not os.path.exists(onnx_file):
-            raise FileNotFoundError(
-                f"ONNX model file not found: {onnx_file}. "
-                f"Did you check model_path in config.json?"
-            )
+            raise FileNotFoundError(f"ONNX model file not found: {onnx_file}. Did you check model_path in config.json?")
 
         tokenizer_json = os.path.join(onnx_dir, "tokenizer.json")
         if not os.path.exists(tokenizer_json):
             raise FileNotFoundError(
-                f"tokenizer.json not found at {tokenizer_json}. "
-                f"This file is required for the fast Rust tokenizer."
+                f"tokenizer.json not found at {tokenizer_json}. This file is required for the fast Rust tokenizer."
             )
         _tr(f"Tokenizer.from_file start (path={tokenizer_json})")
         from tokenizers import Tokenizer as _FastTok
