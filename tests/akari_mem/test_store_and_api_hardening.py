@@ -841,3 +841,94 @@ def test_duplicate_host_and_origin_headers_rejected(monkeypatch: pytest.MonkeyPa
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_rebuild_vectors_reindexes_all_and_serializes_with_flush_index(tmp_path: Path) -> None:
+    emb = FakeEmbeddingProvider("test/rebuild-model-v2")
+    store = MemoryStore(data_dir=str(tmp_path), embedding_provider=emb)
+
+    # Seed one already-flushed memory and one still-pending memory so both
+    # INSERT and ON CONFLICT DO UPDATE branches of rebuild_vectors() execute.
+    id1 = store.save("Rebuild Alpha", "quantum alpha vector rebuild", tags="rebuild", project="p1")
+    id2 = store.save_sqlite_only("Rebuild Beta", "beta vector pending rebuild", tags="rebuild", project="p1")
+
+    # Inject a stale orphan vector in ChromaDB and outdated model metadata.
+    store._collection.add(
+        ids=["mem_99999"],
+        documents=["stale orphan document"],
+        metadatas=[{"sqlite_id": 99999, "title": "Stale", "tags": "", "project": "", "source": ""}],
+    )
+    store._set_meta("embedding_model", "test/old-model-v1")
+    assert store._collection.count() == 2
+
+    # 1) rebuild_vectors() must succeed without SQLite UPSERT syntax errors,
+    #    purge stale vectors, re-embed all memories, clear pending, and update meta.
+    store.rebuild_vectors()
+
+    assert store._collection.count() == 2
+    assert set(store._collection.get(include=[])["ids"]) == {f"mem_{id1}", f"mem_{id2}"}
+    assert store._get_meta("embedding_model") == "test/rebuild-model-v2"
+
+    conn = sqlite3.connect(store.db_path)
+    assert conn.execute("SELECT id, revision FROM pending").fetchall() == []
+    conn.close()
+
+    hits = store.deep_search("quantum alpha vector rebuild", limit=5, project="p1")
+    assert id1 in [r["id"] for r in hits]
+
+    # 2) Concurrency safety: a concurrent flush_index() must block on _index_lock
+    #    rather than consuming pending rows before rebuild_vectors() clears ChromaDB.
+    original_get = store._collection.get
+    entered_clear = threading.Event()
+    allow_clear_proceed = threading.Event()
+    flush_done = threading.Event()
+    flush_results: list[int] = []
+    errors: list[BaseException] = []
+
+    def paused_get(*args: Any, **kwargs: Any) -> Any:
+        if not entered_clear.is_set():
+            entered_clear.set()
+            allow_clear_proceed.wait(timeout=2.0)
+        return original_get(*args, **kwargs)
+
+    def run_rebuild() -> None:
+        try:
+            store.rebuild_vectors()
+        except BaseException as exc:  # pragma: no cover - surfaced via assert
+            errors.append(exc)
+
+    def run_flush() -> None:
+        try:
+            flush_results.append(store.flush_index())
+        except BaseException as exc:  # pragma: no cover - surfaced via assert
+            errors.append(exc)
+        finally:
+            flush_done.set()
+
+    store._collection.get = paused_get  # type: ignore[method-assign]
+    rebuild_t = threading.Thread(target=run_rebuild)
+    flush_t = threading.Thread(target=run_flush)
+    try:
+        rebuild_t.start()
+        assert entered_clear.wait(timeout=2.0)
+
+        flush_t.start()
+        # flush_index() must remain blocked on _index_lock while rebuild holds it.
+        assert not flush_done.wait(timeout=0.05)
+
+        allow_clear_proceed.set()
+        rebuild_t.join(timeout=5.0)
+        flush_t.join(timeout=5.0)
+    finally:
+        allow_clear_proceed.set()
+        store._collection.get = original_get  # type: ignore[method-assign]
+
+    assert errors == []
+    assert flush_done.is_set()
+    assert flush_results == [0]
+    assert store._collection.count() == 2
+    assert set(store._collection.get(include=[])["ids"]) == {f"mem_{id1}", f"mem_{id2}"}
+
+    conn = sqlite3.connect(store.db_path)
+    assert conn.execute("SELECT id, revision FROM pending").fetchall() == []
+    conn.close()
