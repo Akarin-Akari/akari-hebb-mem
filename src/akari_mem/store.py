@@ -267,82 +267,86 @@ class MemoryStore:
         Returns:
             Total number of pending entries flushed (including delete tombstones).
         """
-        from akari_mem.chunker import chunk_text
-
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
 
-        flushed = 0
         with self._index_lock:
-            db = self._db()
-            try:
-                while True:
-                    items = db.execute(
-                        "SELECT id, revision FROM pending ORDER BY id LIMIT ?",
-                        (batch_size,),
-                    ).fetchall()
-                    if not items:
-                        break
+            return self._flush_index_locked(batch_size=batch_size)
 
-                    batch_ids: list[str] = []
-                    batch_docs: list[str] = []
-                    batch_metas: list[dict[str, Any]] = []
-                    ack_pairs: list[tuple[int, Any]] = []
+    def _flush_index_locked(self, batch_size: int = 32) -> int:
+        """Flush pending outbox entries to ChromaDB. Caller must hold self._index_lock."""
+        from akari_mem.chunker import chunk_text
 
-                    for item in items:
-                        mid = int(item["id"])
-                        rev = item["revision"]
-                        row = db.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
+        flushed = 0
+        db = self._db()
+        try:
+            while True:
+                items = db.execute(
+                    "SELECT id, revision FROM pending ORDER BY id LIMIT ?",
+                    (batch_size,),
+                ).fetchall()
+                if not items:
+                    break
 
-                        try:
-                            self._collection.delete(where={"sqlite_id": mid})
-                        except Exception:
-                            # Fallback for legacy single-chunk documents without sqlite_id metadata.
-                            # Do not swallow fallback errors: propagate so pending rows/tombstones
-                            # stay unacknowledged and are retried on the next flush.
-                            logger.warning(
-                                "ChromaDB delete by sqlite_id=%s failed; falling back to id delete",
-                                mid,
-                                exc_info=True,
-                            )
-                            self._collection.delete(ids=[f"mem_{mid}"])
+                batch_ids: list[str] = []
+                batch_docs: list[str] = []
+                batch_metas: list[dict[str, Any]] = []
+                ack_pairs: list[tuple[int, Any]] = []
 
-                        if row:
-                            document = f"{row['title']}\n{row['text']}"
-                            chunks = chunk_text(document) or [document]
-                            prefix = f"mem_{mid}"
-                            ids = [prefix] if len(chunks) == 1 else [f"{prefix}_chunk_{i}" for i in range(len(chunks))]
-                            base_meta = {
-                                "sqlite_id": mid,
-                                "title": row["title"][:200],
-                                "tags": row["tags"] or "",
-                                "project": row["project"] or "",
-                                "source": row["source"] or "",
-                                "total_chunks": len(chunks),
-                            }
-                            batch_ids.extend(ids)
-                            batch_docs.extend(chunks)
-                            batch_metas.extend({**base_meta, "chunk_index": i} for i in range(len(chunks)))
+                for item in items:
+                    mid = int(item["id"])
+                    rev = item["revision"]
+                    row = db.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
 
-                        ack_pairs.append((mid, rev))
-
-                    if batch_ids:
-                        self._collection.add(
-                            ids=batch_ids,
-                            documents=batch_docs,
-                            metadatas=batch_metas,
+                    try:
+                        self._collection.delete(where={"sqlite_id": mid})
+                    except Exception:
+                        # Fallback for legacy single-chunk documents without sqlite_id metadata.
+                        # Do not swallow fallback errors: propagate so pending rows/tombstones
+                        # stay unacknowledged and are retried on the next flush.
+                        logger.warning(
+                            "ChromaDB delete by sqlite_id=%s failed; falling back to id delete",
+                            mid,
+                            exc_info=True,
                         )
+                        self._collection.delete(ids=[f"mem_{mid}"])
 
-                    # Conditionally delete only rows whose revision did not advance mid-flush
-                    with db:
-                        for mid, rev in ack_pairs:
-                            cur = db.execute(
-                                "DELETE FROM pending WHERE id = ? AND revision = ?",
-                                (mid, rev),
-                            )
-                            flushed += cur.rowcount
-            finally:
-                db.close()
+                    if row:
+                        document = f"{row['title']}\n{row['text']}"
+                        chunks = chunk_text(document) or [document]
+                        prefix = f"mem_{mid}"
+                        ids = [prefix] if len(chunks) == 1 else [f"{prefix}_chunk_{i}" for i in range(len(chunks))]
+                        base_meta = {
+                            "sqlite_id": mid,
+                            "title": row["title"][:200],
+                            "tags": row["tags"] or "",
+                            "project": row["project"] or "",
+                            "source": row["source"] or "",
+                            "total_chunks": len(chunks),
+                        }
+                        batch_ids.extend(ids)
+                        batch_docs.extend(chunks)
+                        batch_metas.extend({**base_meta, "chunk_index": i} for i in range(len(chunks)))
+
+                    ack_pairs.append((mid, rev))
+
+                if batch_ids:
+                    self._collection.add(
+                        ids=batch_ids,
+                        documents=batch_docs,
+                        metadatas=batch_metas,
+                    )
+
+                # Conditionally delete only rows whose revision did not advance mid-flush
+                with db:
+                    for mid, rev in ack_pairs:
+                        cur = db.execute(
+                            "DELETE FROM pending WHERE id = ? AND revision = ?",
+                            (mid, rev),
+                        )
+                        flushed += cur.rowcount
+        finally:
+            db.close()
 
         return flushed
 
@@ -741,15 +745,17 @@ class MemoryStore:
     def rebuild_vectors(self) -> None:
         """Re-embed all memories in ChromaDB with chunking. Use after changing embedding model."""
         logger.info("Rebuilding vector index (with chunking)...")
-        with closing(self._db()) as db, db:
-            db.execute(
-                "INSERT INTO pending(id, revision) "
-                "SELECT id, 1 FROM memories "
-                "ON CONFLICT(id) DO UPDATE SET revision = pending.revision + 1"
-            )
-        existing = self._collection.get(include=[])["ids"]
-        if existing:
-            self._collection.delete(ids=existing)
-        flushed = self.flush_index()
-        self._set_meta("embedding_model", self._provider.model_name)
+        with self._index_lock:
+            with closing(self._db()) as db, db:
+                # WHERE true disambiguates SQLite UPSERT ON CONFLICT from JOIN ON syntax
+                db.execute(
+                    "INSERT INTO pending(id, revision) "
+                    "SELECT id, 1 FROM memories WHERE true "
+                    "ON CONFLICT(id) DO UPDATE SET revision = pending.revision + 1"
+                )
+            existing = self._collection.get(include=[])["ids"]
+            if existing:
+                self._collection.delete(ids=existing)
+            flushed = self._flush_index_locked()
+            self._set_meta("embedding_model", self._provider.model_name)
         logger.info(f"Rebuild complete: {flushed} memories re-embedded with {self._provider.model_name}")
