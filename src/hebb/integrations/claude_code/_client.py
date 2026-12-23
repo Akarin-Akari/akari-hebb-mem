@@ -10,9 +10,15 @@ from typing import Any, cast
 
 import httpx
 
-from hebb.utils.service import ensure_service_running, resolve_base_url
+from hebb.utils.service import ensure_service_running, is_server_running, resolve_base_url
 
 logger = logging.getLogger(__name__)
+
+# Hooks with tight budgets (e.g. UserPromptSubmit's 5s Claude Code hook timeout)
+# must fail fast via a short /health probe instead of blocking up to 15s on
+# OS service auto-start.
+_FAST_PROBE_ONLY_MAX_TIMEOUT = 5.0
+_FAST_PROBE_TIMEOUT = 0.5
 
 
 def read_hook_input() -> dict[str, Any]:
@@ -53,7 +59,30 @@ def resolve_session_id(hook_input: dict[str, Any]) -> str:
 def get_client(timeout: float = 10) -> httpx.Client:
     """Return a synchronous HTTP client pointing at the Hebb Mind REST API.
 
-    Auto-starts the service if not running.
+    For latency-sensitive hooks (``timeout <= 5.0``), checks ``/health`` with a
+    fast probe and raises :class:`httpx.ConnectError` when unreachable instead
+    of blocking up to 15s on service auto-start. For longer-budget hooks
+    (SessionStart / Stop), bounds auto-start wait to fit within ``timeout``.
+
+    Args:
+        timeout: Per-request HTTP timeout in seconds.
+
+    Returns:
+        Configured synchronous :class:`httpx.Client`.
+
+    Raises:
+        httpx.ConnectError: If the Hebb Mind daemon is unreachable within the
+            hook's startup budget.
     """
-    ensure_service_running()
-    return httpx.Client(base_url=resolve_base_url(), timeout=timeout)
+    url = resolve_base_url()
+    if timeout <= _FAST_PROBE_ONLY_MAX_TIMEOUT:
+        probe_timeout = min(_FAST_PROBE_TIMEOUT, max(0.05, float(timeout)))
+        if not is_server_running(url, timeout=probe_timeout):
+            raise httpx.ConnectError(f"Hebb Mind service unreachable at {url}")
+        return httpx.Client(base_url=url, timeout=timeout)
+
+    wait_seconds = min(15.0, max(0.0, float(timeout) * 0.5))
+    probe_timeout = min(1.0, max(0.2, float(timeout) * 0.1))
+    if not ensure_service_running(wait_seconds=wait_seconds, probe_timeout=probe_timeout):
+        raise httpx.ConnectError(f"Hebb Mind service unreachable at {url}")
+    return httpx.Client(base_url=url, timeout=timeout)

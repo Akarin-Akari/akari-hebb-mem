@@ -19,6 +19,19 @@ import pytest
 from hebb.integrations.claude_code import recall, stop
 
 
+@pytest.fixture(autouse=True)
+def _isolate_audit_hook_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Isolate hook audit tests from live ~/.hebb, ~/.akari-hebb-mem, and local daemons."""
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path / "hebb-home"))
+    monkeypatch.setenv("AHM_HOME", str(tmp_path / "ahm-home"))
+    monkeypatch.setenv("AKARI_MEM_HOME", str(tmp_path / "akari-mem-home"))
+    monkeypatch.setenv("AKARI_MEM_URL", "http://127.0.0.1:59999")
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "0")
+    monkeypatch.delenv("AKARI_MEM_DB_PATH", raising=False)
+    monkeypatch.delenv("AKARI_MEM_DATA_DIR", raising=False)
+    monkeypatch.delenv("HEBB_URL", raising=False)
+
+
 class _FakeResponse:
     def __init__(self, payload: dict | None = None) -> None:
         self._payload = payload or {}
@@ -168,6 +181,45 @@ class TestRecallMalformedResponse:
         monkeypatch.setattr(recall, "get_client", lambda timeout=20: client)
         recall.handle()
         assert capsys.readouterr().out == ""
+
+    def test_non_dict_memory_without_session_id_does_not_raise(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ):
+        # Regression: when session_id and transcript_path are both absent
+        # (session_id == ""), _is_current_session short-circuits and malformed
+        # entries reach merge_federated_candidates / _emit / summarize_hits.
+        client = _RecallClient(payload={"results": [{"score": 0.9, "memory": "oops"}, "not-a-dict", 123]})
+        monkeypatch.setattr(recall, "read_hook_input", lambda: {"prompt": "give me prior context"})
+        monkeypatch.setattr(recall, "get_client", lambda timeout=4.0: client)
+        recall.handle_prompt()
+        assert capsys.readouterr().out == ""
+        assert client.closed is True
+
+        client_ss = _RecallClient(payload={"results": [{"score": 0.9, "memory": "oops"}]})
+        monkeypatch.setattr(recall, "read_hook_input", lambda: {})
+        monkeypatch.setattr(recall, "get_client", lambda timeout=20: client_ss)
+        recall.handle()
+        assert capsys.readouterr().out == ""
+        assert client_ss.closed is True
+
+    def test_unexpected_federated_recall_error_is_guarded_and_audited(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ):
+        audit_events: list[tuple[str, dict]] = []
+        monkeypatch.setattr(recall, "write_audit_event", lambda ev, payload: audit_events.append((ev, payload)))
+        monkeypatch.setattr(recall, "read_hook_input", lambda: {"session_id": "s1", "prompt": "trigger error path"})
+        monkeypatch.setattr(
+            recall,
+            "federated_recall",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("unexpected pipeline failure")),
+        )
+        recall.handle_prompt()
+        assert capsys.readouterr().out == ""
+        assert len(audit_events) == 1
+        ev, payload = audit_events[0]
+        assert ev == "pre_invocation"
+        assert payload["outcome"] == "error"
+        assert "unexpected pipeline failure" in payload["error"]
 
 
 # ---------------------------------------------------------------------------

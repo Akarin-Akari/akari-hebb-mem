@@ -155,7 +155,9 @@ def test_merge_federated_candidates_dedup_and_quota() -> None:
     assert contents.count("Hebb 检索优化方案 去掉相对归一化") == 1
 
 
-def test_observed_recall_passes_akari_through_domain_and_judge(monkeypatch) -> None:
+def test_observed_recall_passes_akari_through_domain_and_judge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "1")
     fake_client = MagicMock()
     akari_legal = normalize_akari_record(
         {"id": 2, "title": "裁决", "text": "乐宜收裁决书", "tags": "仲裁", "project": "乐宜收仲裁"}

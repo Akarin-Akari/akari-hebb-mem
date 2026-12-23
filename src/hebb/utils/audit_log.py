@@ -31,33 +31,41 @@ def audit_log_path(home: Path | None = None) -> Path:
     return base / "logs" / "search_audit.jsonl"
 
 
+def _safe_round_score(val: Any) -> float:
+    try:
+        return round(float(val or 0), 4)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def summarize_hits(results: Sequence[Any], limit: int = 5) -> list[dict[str, Any]]:
     """Extract compact diagnostic fields from search results (Pydantic models or REST dicts)."""
     out: list[dict[str, Any]] = []
     for item in results[:limit]:
         if isinstance(item, dict):
-            mem = item.get("memory") or {}
+            raw_mem = item.get("memory")
+            mem = raw_mem if isinstance(raw_mem, dict) else {}
             content = str(mem.get("content") or "")
             first_line = content.splitlines()[0][:_TITLE_PREVIEW_LEN] if content else ""
             out.append(
                 {
                     "id": mem.get("id", ""),
                     "partition": mem.get("partition_id", ""),
-                    "score": round(float(item.get("score", 0) or 0), 4),
-                    "raw_rel": round(float(item.get("relevance_score", 0) or 0), 4),
+                    "score": _safe_round_score(item.get("score", 0)),
+                    "raw_rel": _safe_round_score(item.get("relevance_score", 0)),
                     "title": first_line,
                 }
             )
         else:
-            mem = getattr(item, "memory", None)
-            content = str(getattr(mem, "content", "") or "")
+            mem_obj = getattr(item, "memory", None)
+            content = str(getattr(mem_obj, "content", "") or "")
             first_line = content.splitlines()[0][:_TITLE_PREVIEW_LEN] if content else ""
             out.append(
                 {
-                    "id": getattr(mem, "id", ""),
-                    "partition": getattr(mem, "partition_id", ""),
-                    "score": round(float(getattr(item, "score", 0) or 0), 4),
-                    "raw_rel": round(float(getattr(item, "relevance_score", 0) or 0), 4),
+                    "id": getattr(mem_obj, "id", ""),
+                    "partition": getattr(mem_obj, "partition_id", ""),
+                    "score": _safe_round_score(getattr(item, "score", 0)),
+                    "raw_rel": _safe_round_score(getattr(item, "relevance_score", 0)),
                     "title": first_line,
                 }
             )

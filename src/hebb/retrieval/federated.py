@@ -7,8 +7,9 @@ import math
 import os
 import re
 import sqlite3
+import threading
+import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import closing
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -436,15 +437,6 @@ def search_knowledge_sidecar(
     return candidates
 
 
-def _collect_future_result(future: Future[list[dict[str, Any]]], *, label: str) -> list[dict[str, Any]]:
-    try:
-        result = future.result(timeout=0)
-        return list(result) if isinstance(result, list) else []
-    except Exception:
-        logger.debug("Federated recall %s branch failed", label, exc_info=True)
-        return []
-
-
 def federated_recall(
     query: str,
     *,
@@ -456,10 +448,11 @@ def federated_recall(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Run Hebb recall and knowledge-sidecar search concurrently under one deadline.
 
-    Uses a 2-worker :class:`ThreadPoolExecutor` and shuts down non-blockingly
-    (``wait=False, cancel_futures=True``) so a hung branch never stalls the caller
-    past the shared timeout. Failure or timeout on either side preserves the other
-    side's results intact.
+    Runs each source in a daemon :class:`threading.Thread` (rather than
+    :class:`~concurrent.futures.ThreadPoolExecutor`, whose ``atexit`` handler
+    blocks process exit until every worker finishes) so a timed-out branch
+    neither stalls the caller nor delays CLI hook exit. Failure or timeout on
+    either side preserves the other side's results intact.
 
     Args:
         query: Search query string.
@@ -477,43 +470,84 @@ def federated_recall(
     if budget <= 0:
         return [], []
 
-    exclude = excluded_knowledge_projects(settings, cwd=cwd)
-    executor = ThreadPoolExecutor(max_workers=2)
-    try:
-        hebb_future = executor.submit(hebb_fetcher)
-        kb_future = executor.submit(
-            search_knowledge_sidecar,
-            query,
-            settings=settings,
-            limit=limit,
-            exclude_projects=exclude,
-            timeout=budget,
-        )
-        done, not_done = wait((hebb_future, kb_future), timeout=budget)
-        for pending in not_done:
-            pending.cancel()
+    run_kb = limit > 0 and bool(query.strip())
+    exclude = excluded_knowledge_projects(settings, cwd=cwd) if run_kb else ()
 
-        hebb_hits = _collect_future_result(hebb_future, label="hebb") if hebb_future in done else []
-        kb_hits = _collect_future_result(kb_future, label="akari_mem") if kb_future in done else []
-        return hebb_hits, kb_hits
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+    hebb_done = threading.Event()
+    kb_done = threading.Event()
+    hebb_box: list[list[dict[str, Any]]] = []
+    kb_box: list[list[dict[str, Any]]] = []
+
+    def _run_hebb() -> None:
+        try:
+            result = hebb_fetcher()
+            if isinstance(result, list):
+                hebb_box.append(list(result))
+        except Exception:
+            logger.debug("Federated recall hebb branch failed", exc_info=True)
+        finally:
+            hebb_done.set()
+
+    def _run_kb() -> None:
+        try:
+            result = search_knowledge_sidecar(
+                query,
+                settings=settings,
+                limit=limit,
+                exclude_projects=exclude,
+                timeout=budget,
+            )
+            if isinstance(result, list):
+                kb_box.append(list(result))
+        except Exception:
+            logger.debug("Federated recall akari_mem branch failed", exc_info=True)
+        finally:
+            kb_done.set()
+
+    deadline = time.monotonic() + budget
+    hebb_thread = threading.Thread(target=_run_hebb, name="hebb-federated-hebb", daemon=True)
+    hebb_thread.start()
+
+    kb_thread: threading.Thread | None = None
+    if run_kb:
+        kb_thread = threading.Thread(target=_run_kb, name="hebb-federated-kb", daemon=True)
+        kb_thread.start()
+
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        hebb_done.wait(timeout=remaining)
+    if kb_thread is not None:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            kb_done.wait(timeout=remaining)
+
+    hebb_hits = hebb_box[0] if hebb_done.is_set() and hebb_box else []
+    kb_hits = kb_box[0] if kb_done.is_set() and kb_box else []
+    return hebb_hits, kb_hits
 
 
-def _item_score(item: dict[str, Any]) -> float:
+def _item_score(item: Any) -> float:
+    if not isinstance(item, dict):
+        return 0.0
     raw = item.get("score", 0.0)
     if _is_finite_number(raw):
         return float(raw)
     return 0.0
 
 
-def _content_fingerprint(item: dict[str, Any]) -> str:
-    content = str((item.get("memory") or {}).get("content") or "")
+def _content_fingerprint(item: Any) -> str:
+    if not isinstance(item, dict):
+        return ""
+    mem = item.get("memory")
+    if not isinstance(mem, dict):
+        return ""
+    content = str(mem.get("content") or "")
     return re.sub(r"\s+", "", content)[:80].lower()
 
 
 def _dedup_pool(pool: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    ordered = sorted(pool, key=_item_score, reverse=True)
+    valid = [item for item in pool if isinstance(item, dict)]
+    ordered = sorted(valid, key=_item_score, reverse=True)
     unique: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in ordered:
