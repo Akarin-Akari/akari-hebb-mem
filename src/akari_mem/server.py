@@ -9,35 +9,24 @@ ROLE (改造后职责):
 - 多个 agent 共享同一个 daemon → 模型只加载一次, VRAM 共享
 
 Usage:
-  python server.py                    # MCP stdio thin client (默认)
-  python server.py --migrate          # 本地迁移 (一次性, 临时加载 store)
-  python server.py --rebuild          # 重建向量索引 (一次性, 临时加载)
-  python server.py --rebuild-fts      # 重建 FTS5 索引 (一次性)
-  python server.py --test             # 本地快速测试
+  ahm-kb-mcp                    # MCP stdio thin client (默认)
+  ahm-kb-mcp --migrate          # 本地迁移 (一次性, 临时加载 store)
+  ahm-kb-mcp --rebuild          # 重建向量索引 (一次性, 临时加载)
+  ahm-kb-mcp --rebuild-fts      # 重建 FTS5 索引 (一次性)
+  ahm-kb-mcp --test             # 本地快速测试
 """
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
 import os
 import sys
-
-# ──────────────────────────────────────────────────────────────
-# CRITICAL: Redirect OS-level stderr (fd 2) to a file BEFORE imports
-# 即使是 thin client, MCP stdio 管道阻塞规则仍然适用 (mcp/FastMCP 库自身
-# 可能写 stderr)。保留这个保护层。
-# ──────────────────────────────────────────────────────────────
-try:
-    _SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
-    _DATA_DIR = os.path.join(_SERVER_DIR, "data")
-    os.makedirs(_DATA_DIR, exist_ok=True)
-    _STDERR_LOG = os.path.join(_DATA_DIR, "stderr.log")
-    _fd = os.open(_STDERR_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-    os.dup2(_fd, 2)
-    os.close(_fd)
-    sys.stderr = os.fdopen(2, "w", buffering=1, encoding="utf-8", errors="replace")
-except Exception:
-    pass
+from typing import Any
 
 # ──────────────────────────────────────────────────────────────
 # HF offline + sys.path cleanup (thin client 也可能间接 import 这些库)
-# CUDA preload 不需要 (thin client 不加载模型)
 # ──────────────────────────────────────────────────────────────
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
@@ -45,17 +34,13 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
-import json
-import asyncio
-import logging
-
-# Load .env and setup paths
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 _SRC_ROOT = os.path.dirname(_PROJECT_ROOT)
 if _SRC_ROOT not in sys.path:
     sys.path.insert(0, _SRC_ROOT)
 
-from akari_mem.env_loader import setup, resolve_config  # noqa: E402
+from akari_mem.env_loader import resolve_config, setup  # noqa: E402
+
 setup()
 
 # Remove polluting Python 3.14 paths
@@ -64,35 +49,51 @@ _BAD_PATH_MARKERS = [
     os.path.normcase(r"C:\Python314"),
 ]
 sys.path[:] = [
-    _p for _p in sys.path
-    if not any(
-        os.path.normcase(os.path.abspath(_p)).startswith(_bad)
-        for _bad in _BAD_PATH_MARKERS
-    )
+    _p
+    for _p in sys.path
+    if not any(os.path.normcase(os.path.abspath(_p)).startswith(_bad) for _bad in _BAD_PATH_MARKERS)
 ]
 os.environ.pop("PYTHONPATH", None)
 os.environ.pop("AKARI_MEM_LIBS", None)
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
-from akari_mem.daemon_client import get_client, DaemonError  # noqa: E402
+
+from akari_mem.daemon_client import DaemonError, get_client  # noqa: E402
+
+# ──────────────────────────────────────────────────────────────
+# OS fd 2 redirection (activated inside main() before MCP stdio,
+# NOT at import time so unit tests keep pytest stderr capture)
+# ──────────────────────────────────────────────────────────────
+_stderr_redirected = False
+
+
+def _redirect_stderr(data_dir: str | None = None) -> None:
+    """Redirect OS-level stderr (fd 2) to a log file to prevent MCP stdio pipe deadlocks."""
+    global _stderr_redirected
+    if _stderr_redirected:
+        return
+    _stderr_redirected = True
+    try:
+        target_dir = data_dir or config.get("data_dir") or os.path.join(_PROJECT_ROOT, "data")
+        os.makedirs(target_dir, exist_ok=True)
+        stderr_log = os.path.join(target_dir, "stderr.log")
+        fd = os.open(stderr_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        os.dup2(fd, 2)
+        os.close(fd)
+        sys.stderr = os.fdopen(2, "w", buffering=1, encoding="utf-8", errors="replace")
+        # Re-bind logging StreamHandlers to the redirected stderr stream
+        for handler in logging.getLogger().handlers:
+            if isinstance(handler, logging.StreamHandler):
+                handler.setStream(sys.stderr)
+    except Exception:
+        pass
+
 
 # ──────────────────────────────────────────────────────────────
 # Config
 # ──────────────────────────────────────────────────────────────
-CONFIG_PATH = os.path.join(_PROJECT_ROOT, "config.json")
-
-
-def load_config() -> dict:
-    defaults = {
-        "data_dir": os.path.join(_PROJECT_ROOT, "data"),
-        "embedding": {"mode": "default"},
-        "log_level": "INFO",
-    }
-    if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            user_cfg = json.load(f)
-        defaults.update(user_cfg)
-    return resolve_config(defaults)
+def load_config() -> dict[str, Any]:
+    return resolve_config()
 
 
 config = load_config()
@@ -114,7 +115,7 @@ def _ensure_daemon() -> bool:
 
 
 # ──────────────────────────────────────────────────────────────
-# MCP Server
+# MCP Server (preserve FastMCP("akari-mem") and all 8 original tools)
 # ──────────────────────────────────────────────────────────────
 mcp = FastMCP(
     "akari-mem",
@@ -137,9 +138,7 @@ def _err_text(prefix: str, e: Exception) -> str:
 
 
 @mcp.tool()
-async def quick_search(
-    query: str, limit: int = 5, project: str = "", tags: str = ""
-) -> str:
+async def quick_search(query: str, limit: int = 5, project: str = "", tags: str = "") -> str:
     """
     Fast keyword search (FTS5). Millisecond-level, no model loading.
     Best for: exact name matching, specific terms, simple lookups.
@@ -151,7 +150,8 @@ async def quick_search(
         project: Filter by project name (optional)
         tags: Filter by tag keyword (optional)
     """
-    def _impl():
+
+    def _impl() -> str:
         try:
             rows = _client.quick_search(query, limit=limit, project=project, tags=tags)
         except DaemonError as e:
@@ -169,9 +169,7 @@ async def quick_search(
 
 
 @mcp.tool()
-async def search_memory(
-    query: str, limit: int = 5, project: str = "", tags: str = ""
-) -> str:
+async def search_memory(query: str, limit: int = 5, project: str = "", tags: str = "") -> str:
     """
     Deep hybrid search: vector(BGE-M3) + keyword(FTS5) + RRF fusion + rerank.
     Takes 5-15s on first call (model loading), ~1-3s after warm-up.
@@ -183,14 +181,17 @@ async def search_memory(
         project: Filter by project name (optional)
         tags: Filter by tag keyword (optional)
     """
-    def _impl():
+
+    def _impl() -> str:
         try:
             rows = _client.deep_search(query, limit=limit, project=project, tags=tags)
         except DaemonError as e:
             return _err_text("[daemon error]", e)
+        degraded = getattr(rows, "mode", "") == "fts-fallback"
+        mode_label = "deep: FTS only, vector unavailable" if degraded else "deep"
         if not rows:
-            return "No memories found."
-        lines = [f"[deep] Found {len(rows)} memories (use get_memory(id) for full content):\n"]
+            return "No memories found." + (f" [{mode_label}]" if degraded else "")
+        lines = [f"[{mode_label}] Found {len(rows)} memories (use get_memory(id) for full content):\n"]
         for r in rows:
             rrf = r.get("rrf_score", "-")
             preview = (r.get("text") or "")[:100].replace("\n", " ")
@@ -211,7 +212,8 @@ async def get_memory(memory_id: int) -> str:
     Args:
         memory_id: The ID of the memory to retrieve
     """
-    def _impl():
+
+    def _impl() -> str:
         try:
             row = _client.get_memory(memory_id)
         except DaemonError as e:
@@ -247,10 +249,15 @@ async def save_memory(title: str, text: str, tags: str = "", project: str = "") 
         tags: Comma-separated tags (optional)
         project: Project name (optional)
     """
-    def _impl():
+
+    def _impl() -> str:
         try:
             result = _client.save_memory(
-                title=title, text=text, tags=tags, project=project, source="mcp",
+                title=title,
+                text=text,
+                tags=tags,
+                project=project,
+                source="mcp",
             )
         except DaemonError as e:
             return _err_text("[daemon error]", e)
@@ -275,7 +282,8 @@ async def list_memories(limit: int = 10) -> str:
     Args:
         limit: Number of memories to show (default 10)
     """
-    def _impl():
+
+    def _impl() -> str:
         try:
             rows = _client.list_memories(limit)
         except DaemonError as e:
@@ -300,7 +308,8 @@ async def delete_memory(memory_id: int) -> str:
     Args:
         memory_id: The ID of the memory to delete
     """
-    def _impl():
+
+    def _impl() -> str:
         try:
             result = _client.delete_memory(memory_id)
         except DaemonError as e:
@@ -330,9 +339,9 @@ async def update_memory(
         tags: New tags (optional, omit to keep current)
         project: New project name (optional, omit to keep current)
     """
-    def _impl():
-        # Collect only non-None fields
-        fields = {}
+
+    def _impl() -> str:
+        fields: dict[str, Any] = {}
         if title is not None:
             fields["title"] = title
         if text is not None:
@@ -366,7 +375,8 @@ async def update_memory(
 @mcp.tool()
 async def get_stats() -> str:
     """Get memory store statistics: total count, embedding model, projects, etc."""
-    def _impl():
+
+    def _impl() -> str:
         try:
             s = _client.get_stats()
         except DaemonError as e:
@@ -395,37 +405,41 @@ async def get_stats() -> str:
 # ──────────────────────────────────────────────────────────────
 # CLI commands (本地一次性操作, 不走 daemon)
 # ──────────────────────────────────────────────────────────────
-def _local_store():
+_MAINTENANCE_FLAGS = frozenset({"--migrate", "--rebuild", "--rebuild-fts", "rebuild-fts"})
+
+
+def _local_store() -> Any:
     """临时加载本地 store (仅用于 CLI 子命令)。"""
-    # 这里允许 import 重型库, 因为 CLI 子命令是一次性的
     from akari_mem.embeddings import create_provider
     from akari_mem.rerank import create_reranker
     from akari_mem.store import MemoryStore
+
     p = create_provider(config.get("embedding", {}))
     r = create_reranker(config.get("rerank", {}))
     return MemoryStore(data_dir=config["data_dir"], embedding_provider=p, reranker=r)
 
 
-def run_migrate():
+def run_migrate() -> None:
     """Import from claude-mem. 本地一次性, 不走 daemon。"""
     from akari_mem.migrate import migrate_from_claude_mem
+
     migrate_from_claude_mem(_local_store())
 
 
-def run_rebuild():
+def run_rebuild() -> None:
     _local_store().rebuild_vectors()
 
 
-def run_rebuild_fts():
+def run_rebuild_fts() -> None:
     _local_store().rebuild_fts()
 
 
-def run_test():
+def run_test() -> None:
     """Quick search test via daemon."""
+    queries = ["部署", "数据库初始化", "手册", "测试"]
     if not _ensure_daemon():
         print("Daemon not running, falling back to local store.")
         s = _local_store()
-        queries = ["阿卡林的猫叫什么名字", "赋驾公司的老板", "TPM 职业转型", "RTX 5070 调优"]
         for q in queries:
             results = s.search(q, 3)
             print(f'Query: "{q}"')
@@ -434,7 +448,6 @@ def run_test():
             print()
         return
 
-    queries = ["阿卡林的猫叫什么名字", "赋驾公司的老板", "TPM 职业转型", "RTX 5070 调优"]
     stats = _client.get_stats()
     print(f"Daemon stats: {json.dumps(stats, ensure_ascii=False, indent=2)}\n")
     for q in queries:
@@ -445,29 +458,40 @@ def run_test():
         print()
 
 
-def main():
-    if "--migrate" in sys.argv:
+def main(argv: list[str] | None = None) -> None:
+    args = sys.argv[1:] if argv is None else list(argv)
+
+    # Guard offline maintenance commands against running daemon
+    if set(args) & _MAINTENANCE_FLAGS and _client.is_running():
+        raise SystemExit(
+            f"Refusing offline maintenance while akari-mem daemon is running at {_client.base_url}. "
+            "Stop the daemon first before running --migrate / --rebuild / --rebuild-fts."
+        )
+
+    if "--migrate" in args:
         run_migrate()
         return
-    if "--rebuild" in sys.argv:
+    if "--rebuild" in args:
         run_rebuild()
         return
-    if "--rebuild-fts" in sys.argv:
+    if "--rebuild-fts" in args or "rebuild-fts" in args:
         run_rebuild_fts()
         return
-    if "--test" in sys.argv:
+    if "--test" in args:
         run_test()
         return
 
     # ── Default: MCP stdio thin client ──────────────────────
+    # CRITICAL: Always redirect OS fd 2 before starting FastMCP stdio
+    _redirect_stderr(config.get("data_dir"))
+
     # 启动时立即尝试 spawn/连接 daemon (失败也继续, 用户首次 tool call 会再试)
     try:
         if _ensure_daemon():
             logger.info(f"Daemon ready at {_client.base_url}")
         else:
             logger.warning(
-                f"Daemon unreachable at {_client.base_url}. "
-                "Tools will retry on first call."
+                f"Daemon unreachable at {_client.base_url}. Tools will retry on first call."
             )
     except Exception as e:
         logger.warning(f"Daemon ensure failed at startup: {e}. Will retry per-tool.")

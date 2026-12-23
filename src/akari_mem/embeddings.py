@@ -4,32 +4,47 @@ Embedding providers for akari-mem-mcp.
 Supports 6 modes:
 1. AUTO      — prefers PyTorch MPS/CUDA (BGE-M3 FP16) if torch is installed, else ONNX FP32/FP16
 2. LOCAL     — sentence-transformers (BGE-M3 on Apple MPS / CUDA / CPU), best quality
-3. ONNX      — onnxruntime (BGE-M3 FP32/FP16 with Apple M6 multi-thread AMX or CUDA EP)
+3. ONNX      — onnxruntime (BGE-M3 FP32/FP16 with Apple Silicon multi-thread AMX or CUDA EP)
 4. FASTEMBED — ONNX-based FastEmbed (BGE-small, etc.), lightweight
 5. API       — OpenAI-compatible embedding API, zero local resources
 6. DEFAULT   — ChromaDB built-in (all-MiniLM-L6-v2), fallback
 """
-import os
+
+from __future__ import annotations
+
 import json
 import logging
+import os
 import threading
 from abc import ABC, abstractmethod
-from typing import List, Optional
 
 logger = logging.getLogger("akari-mem.embeddings")
+
+
+def _default_hf_cache_dir() -> str:
+    """Resolve default model cache directory from env or standard HuggingFace cache."""
+    for env_key in ("AKARI_MODEL_CACHE", "HF_HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        return os.path.join(xdg_cache, "huggingface", "hub")
+    return os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
 
 
 def _has_torch_st() -> bool:
     """Return True if both torch and sentence_transformers are importable."""
     try:
-        import torch  # noqa: F401
         import sentence_transformers  # noqa: F401
+        import torch  # noqa: F401
+
         return True
     except ImportError:
         return False
 
 
-def _resolve_hf_snapshot(model_name: str, cache_dir: Optional[str]) -> str:
+def _resolve_hf_snapshot(model_name: str, cache_dir: str | None) -> str:
     """
     Resolve a HuggingFace Hub cache directory (`models--ORG--NAME/snapshots/<hash>`)
     to its concrete local snapshot path so offline loading works instantaneously.
@@ -39,21 +54,23 @@ def _resolve_hf_snapshot(model_name: str, cache_dir: Optional[str]) -> str:
     if os.path.isdir(model_name):
         return model_name
     repo_dir = "models--" + model_name.replace("/", "--")
-    snap_root = os.path.join(cache_dir, repo_dir, "snapshots")
-    if os.path.isdir(snap_root):
-        snaps = sorted(
-            d for d in os.listdir(snap_root)
-            if os.path.isdir(os.path.join(snap_root, d))
-        )
-        for d in reversed(snaps):
-            cand = os.path.join(snap_root, d)
-            if os.path.exists(os.path.join(cand, "config.json")) and (
-                os.path.exists(os.path.join(cand, "pytorch_model.bin"))
-                or os.path.exists(os.path.join(cand, "model.safetensors"))
-            ):
-                return cand
-        if snaps:
-            return os.path.join(snap_root, snaps[0])
+    for snap_root in (
+        os.path.join(cache_dir, repo_dir, "snapshots"),
+        os.path.join(cache_dir, "hub", repo_dir, "snapshots"),
+    ):
+        if os.path.isdir(snap_root):
+            snaps = sorted(
+                d for d in os.listdir(snap_root) if os.path.isdir(os.path.join(snap_root, d))
+            )
+            for d in reversed(snaps):
+                cand = os.path.join(snap_root, d)
+                if os.path.exists(os.path.join(cand, "config.json")) and (
+                    os.path.exists(os.path.join(cand, "pytorch_model.bin"))
+                    or os.path.exists(os.path.join(cand, "model.safetensors"))
+                ):
+                    return cand
+            if snaps:
+                return os.path.join(snap_root, snaps[0])
     return model_name
 
 
@@ -61,7 +78,7 @@ class EmbeddingProvider(ABC):
     """Abstract base for embedding providers."""
 
     @abstractmethod
-    def embed(self, texts: List[str]) -> List[List[float]]:
+    def embed(self, texts: list[str]) -> list[list[float]]:
         """Generate embeddings for a list of texts."""
         ...
 
@@ -86,21 +103,18 @@ class LocalEmbeddingProvider(EmbeddingProvider):
     def __init__(
         self,
         model_name: str = "BAAI/bge-m3",
-        cache_dir: Optional[str] = None,
-        device: Optional[str] = None,
+        cache_dir: str | None = None,
+        device: str | None = None,
         max_length: int = 512,
         batch_size: int = 32,
     ):
         self._model_name = model_name
-        self._cache_dir = cache_dir or os.environ.get(
-            "AKARI_MODEL_CACHE",
-            "/Users/akari/Developer/AI-Tools-Windows-20261103/models",
-        )
+        self._cache_dir = cache_dir or _default_hf_cache_dir()
         self._device = device  # None or "auto" = auto-detect (cuda > mps > cpu)
         self._max_length = int(max_length)
         self._batch_size = int(batch_size)
         self._model = None
-        self._dim: Optional[int] = 1024 if "bge-m3" in model_name.lower() else None
+        self._dim: int | None = 1024 if "bge-m3" in model_name.lower() else None
         self._lock = threading.Lock()
 
     def _resolve_device(self) -> str:
@@ -131,6 +145,7 @@ class LocalEmbeddingProvider(EmbeddingProvider):
         """Pick optimal dtype for the device: MPS -> FP16, CUDA -> BF16/FP16, CPU -> FP32."""
         try:
             import torch
+
             if device == "mps":
                 logger.info("Using FP16 on Apple Silicon Metal (MPS native)")
                 return torch.float16
@@ -167,13 +182,14 @@ class LocalEmbeddingProvider(EmbeddingProvider):
                 )
             try:
                 import torch
+
                 torch.set_num_threads(8)
             except Exception:
                 pass
             model_kwargs = {}
             if dtype is not None:
                 model_kwargs["torch_dtype"] = dtype
-            st_kwargs = {"device": device, "model_kwargs": model_kwargs}
+            st_kwargs: dict = {"device": device, "model_kwargs": model_kwargs}
             if not os.path.isdir(resolved_path):
                 st_kwargs["cache_folder"] = self._cache_dir
             self._model = SentenceTransformer(resolved_path, **st_kwargs)
@@ -188,7 +204,7 @@ class LocalEmbeddingProvider(EmbeddingProvider):
                 f"dtype={dtype_name}, max_seq_length={self._model.max_seq_length}"
             )
 
-    def embed(self, texts: List[str]) -> List[List[float]]:
+    def embed(self, texts: list[str]) -> list[list[float]]:
         self._load()
         with self._lock:
             embeddings = self._model.encode(
@@ -214,6 +230,7 @@ class LocalEmbeddingProvider(EmbeddingProvider):
 
     def unload(self) -> None:
         import gc
+
         with self._lock:
             if self._model is None:
                 return
@@ -224,6 +241,7 @@ class LocalEmbeddingProvider(EmbeddingProvider):
         gc.collect()
         try:
             import torch
+
             if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
                 torch.mps.empty_cache()
             elif torch.cuda.is_available():
@@ -250,13 +268,15 @@ class APIEmbeddingProvider(EmbeddingProvider):
         self._model_name = model_name
         self._dimension = dimension
 
-    def embed(self, texts: List[str]) -> List[List[float]]:
+    def embed(self, texts: list[str]) -> list[list[float]]:
         import urllib.request
 
-        payload = json.dumps({
-            "model": self._model_name,
-            "input": texts,
-        }).encode("utf-8")
+        payload = json.dumps(
+            {
+                "model": self._model_name,
+                "input": texts,
+            }
+        ).encode("utf-8")
 
         req = urllib.request.Request(
             self._api_url,
@@ -291,17 +311,15 @@ class DefaultEmbeddingProvider(EmbeddingProvider):
     def _load(self):
         if self._fn is None:
             try:
-                from chromadb.utils.embedding_functions import (
-                    DefaultEmbeddingFunction,
-                )
+                from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+
                 self._fn = DefaultEmbeddingFunction()
             except ImportError:
-                from chromadb.utils.embedding_functions import (
-                    ONNXMiniLM_L6_V2,
-                )
+                from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+
                 self._fn = ONNXMiniLM_L6_V2()
 
-    def embed(self, texts: List[str]) -> List[List[float]]:
+    def embed(self, texts: list[str]) -> list[list[float]]:
         self._load()
         raw = self._fn(texts)
         results = []
@@ -332,7 +350,7 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
 
     def __init__(
         self,
-        model_path: str = "/Users/akari/Developer/AI-Tools-Windows-20261103/models/bge-m3-onnx-fp32",
+        model_path: str | None = None,
         model_name: str = "BAAI/bge-m3",
         device: str = "cpu",
         max_length: int = 512,
@@ -343,7 +361,7 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
         gpu_mem_limit_gb: float = 3.0,
         cpu_threads: int = 8,
     ):
-        self._model_path = model_path
+        self._model_path = model_path or os.path.join(_default_hf_cache_dir(), "bge-m3-onnx-fp32")
         self._model_name = model_name
         self._device = (device or "cpu").lower()
         self._max_length = int(max_length)
@@ -355,8 +373,8 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
         self._cpu_threads = int(cpu_threads)
         self._session = None
         self._tokenizer = None
-        self._dim: Optional[int] = 1024 if "bge-m3" in model_name.lower() else None
-        self._output_name: Optional[str] = None
+        self._dim: int | None = 1024 if "bge-m3" in model_name.lower() else None
+        self._output_name: str | None = None
         self._needs_token_type_ids: bool = False
 
     def _load(self):
@@ -365,11 +383,10 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
 
         def _tr(msg: str) -> None:
             try:
-                import time as _t
                 import os as _os
-                _p = _os.path.join(
-                    _os.path.dirname(_os.path.abspath(__file__)), "data", "warmup.log"
-                )
+                import time as _t
+
+                _p = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "data", "warmup.log")
                 with open(_p, "a", encoding="utf-8") as _f:
                     _f.write(f"[{_t.strftime('%H:%M:%S')}] [onnx-load] {msg}\n")
                     _f.flush()
@@ -397,12 +414,13 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
             )
         _tr(f"Tokenizer.from_file start (path={tokenizer_json})")
         from tokenizers import Tokenizer as _FastTok
+
         self._tokenizer = _FastTok.from_file(tokenizer_json)
         self._tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
         self._tokenizer.enable_truncation(max_length=self._max_length)
         _tr("Tokenizer.from_file done")
 
-        providers = []
+        providers: list = []
         avail_providers = set(ort.get_available_providers())
         if self._device == "cuda" and "CUDAExecutionProvider" in avail_providers:
             if self._prefer_trt and "TensorrtExecutionProvider" in avail_providers:
@@ -415,31 +433,35 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
                     f"attention_mask:8x{self._max_length},"
                     f"token_type_ids:8x{self._max_length}"
                 )
-                providers.append((
-                    "TensorrtExecutionProvider",
+                providers.append(
+                    (
+                        "TensorrtExecutionProvider",
+                        {
+                            "device_id": 0,
+                            "trt_fp16_enable": True,
+                            "trt_engine_cache_enable": True,
+                            "trt_engine_cache_path": trt_cache_dir,
+                            "trt_max_workspace_size": self._trt_workspace_mb * 1024 * 1024,
+                            "trt_profile_min_shapes": trt_min,
+                            "trt_profile_opt_shapes": trt_opt,
+                            "trt_profile_max_shapes": trt_max,
+                            "trt_force_sequential_engine_build": True,
+                        },
+                    )
+                )
+            providers.append(
+                (
+                    "CUDAExecutionProvider",
                     {
                         "device_id": 0,
-                        "trt_fp16_enable": True,
-                        "trt_engine_cache_enable": True,
-                        "trt_engine_cache_path": trt_cache_dir,
-                        "trt_max_workspace_size": self._trt_workspace_mb * 1024 * 1024,
-                        "trt_profile_min_shapes": trt_min,
-                        "trt_profile_opt_shapes": trt_opt,
-                        "trt_profile_max_shapes": trt_max,
-                        "trt_force_sequential_engine_build": True,
+                        "arena_extend_strategy": "kSameAsRequested",
+                        "cudnn_conv_algo_search": "HEURISTIC",
+                        "cudnn_conv_use_max_workspace": "0",
+                        "do_copy_in_default_stream": True,
+                        "gpu_mem_limit": str(self._gpu_mem_limit_bytes),
                     },
-                ))
-            providers.append((
-                "CUDAExecutionProvider",
-                {
-                    "device_id": 0,
-                    "arena_extend_strategy": "kSameAsRequested",
-                    "cudnn_conv_algo_search": "HEURISTIC",
-                    "cudnn_conv_use_max_workspace": "0",
-                    "do_copy_in_default_stream": True,
-                    "gpu_mem_limit": str(self._gpu_mem_limit_bytes),
-                },
-            ))
+                )
+            )
         providers.append("CPUExecutionProvider")
 
         sess_options = ort.SessionOptions()
@@ -448,7 +470,7 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
         sess_options.enable_cpu_mem_arena = False
         sess_options.log_severity_level = 3
 
-        # Apple Silicon M6 / multi-core CPU tuning: bind intra-op threads to physical cores (8)
+        # Apple Silicon / multi-core CPU tuning: bind intra-op threads to physical cores (8)
         if "CUDAExecutionProvider" not in [p[0] if isinstance(p, tuple) else p for p in providers]:
             if self._cpu_threads > 0:
                 sess_options.intra_op_num_threads = self._cpu_threads
@@ -465,17 +487,13 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
         try:
             try:
                 _saved_fd2 = os.dup(2)
-                _redir_fd = os.open(
-                    _stderr_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND
-                )
+                _redir_fd = os.open(_stderr_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
                 os.dup2(_redir_fd, 2)
                 os.close(_redir_fd)
             except Exception:
                 _saved_fd2 = None
             _tr("ort.InferenceSession start")
-            self._session = ort.InferenceSession(
-                onnx_file, sess_options=sess_options, providers=providers
-            )
+            self._session = ort.InferenceSession(onnx_file, sess_options=sess_options, providers=providers)
             _tr("ort.InferenceSession done")
         finally:
             if _saved_fd2 is not None:
@@ -498,17 +516,13 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
                 break
         if self._output_name is None:
             for o in outputs:
-                if (
-                    len(o.shape) == 2
-                    and isinstance(o.shape[-1], int)
-                    and o.shape[-1] == 1024
-                ):
+                if len(o.shape) == 2 and isinstance(o.shape[-1], int) and o.shape[-1] == 1024:
                     self._output_name = o.name
                     self._dim = 1024
                     break
         if self._output_name is None:
             self._output_name = outputs[0].name
-            self._dim = 1024
+            self._dim = int(outputs[0].shape[-1])
 
         actual = self._session.get_providers()
         logger.info(
@@ -517,9 +531,10 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
         )
 
         import gc as _gc
+
         _gc.collect()
 
-    def embed(self, texts: List[str]) -> List[List[float]]:
+    def embed(self, texts: list[str]) -> list[list[float]]:
         import numpy as np
 
         self._load()
@@ -567,6 +582,7 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
 
     def unload(self) -> None:
         import gc
+
         if self._session is None:
             return
         logger.info(f"Unloading ONNX session (model={self._model_name}) to free memory...")
@@ -593,12 +609,10 @@ class FastEmbedProvider(EmbeddingProvider):
     def __init__(
         self,
         model_name: str = "BAAI/bge-small-zh-v1.5",
-        cache_dir: Optional[str] = None,
+        cache_dir: str | None = None,
     ):
         self._model_name = model_name
-        self._cache_dir = cache_dir or os.environ.get(
-            "AKARI_MODEL_CACHE", "/Users/akari/Developer/AI-Tools-Windows-20261103/models/fastembed"
-        )
+        self._cache_dir = cache_dir or _default_hf_cache_dir()
         self._model = None
         self._dim = self._KNOWN_DIMS.get(model_name)
 
@@ -608,10 +622,7 @@ class FastEmbedProvider(EmbeddingProvider):
             try:
                 from fastembed import TextEmbedding
             except ImportError:
-                raise RuntimeError(
-                    "fastembed not installed. "
-                    "Run: pip install fastembed"
-                )
+                raise RuntimeError("fastembed not installed. Run: pip install fastembed")
             self._model = TextEmbedding(
                 model_name=self._model_name,
                 cache_dir=self._cache_dir,
@@ -619,11 +630,9 @@ class FastEmbedProvider(EmbeddingProvider):
             if self._dim is None:
                 probe = list(self._model.embed(["dim probe"]))
                 self._dim = len(probe[0])
-            logger.info(
-                f"FastEmbed model loaded: {self._model_name} (dim={self._dim})"
-            )
+            logger.info(f"FastEmbed model loaded: {self._model_name} (dim={self._dim})")
 
-    def embed(self, texts: List[str]) -> List[List[float]]:
+    def embed(self, texts: list[str]) -> list[list[float]]:
         self._load()
         return [vec.tolist() for vec in self._model.embed(texts)]
 
@@ -647,15 +656,15 @@ class ChromaEmbeddingAdapter:
     def __init__(self, provider: EmbeddingProvider):
         self.provider = provider
 
-    def __call__(self, input: List[str]) -> List[List[float]]:
+    def __call__(self, input: list[str]) -> list[list[float]]:
         vecs = self.provider.embed(input)
         return [v.tolist() if hasattr(v, "tolist") else v for v in vecs]
 
-    def embed_documents(self, documents: List[str]) -> List[List[float]]:
+    def embed_documents(self, documents: list[str]) -> list[list[float]]:
         vecs = self.provider.embed(documents)
         return [v.tolist() if hasattr(v, "tolist") else v for v in vecs]
 
-    def embed_query(self, input: str) -> List[float]:
+    def embed_query(self, input: str) -> list[float]:
         vec = self.provider.embed([input])[0]
         return vec.tolist() if hasattr(vec, "tolist") else vec
 
@@ -667,7 +676,7 @@ def create_provider(config: dict) -> EmbeddingProvider:
     """
     Factory: create embedding provider from config dict.
 
-    Supports "auto" / "local" with automatic fallback to 8-thread M6 AMX ONNX
+    Supports "auto" / "local" with automatic fallback to 8-thread AMX ONNX
     if PyTorch (`torch` + `sentence-transformers`) is not yet installed in the venv.
     """
     mode = str(config.get("mode", "default")).lower()
@@ -682,13 +691,10 @@ def create_provider(config: dict) -> EmbeddingProvider:
                 max_length=int(config.get("max_length", 512)),
                 batch_size=int(config.get("batch_size", 32)),
             )
-        model_path = config.get(
-            "model_path",
-            "/Users/akari/Developer/AI-Tools-Windows-20261103/models/bge-m3-onnx-fp32",
-        )
+        model_path = config.get("model_path") or os.path.join(_default_hf_cache_dir(), "bge-m3-onnx-fp32")
         if os.path.exists(os.path.join(model_path, "onnx", "model.onnx")):
             logger.info(
-                "PyTorch not found in venv; using Apple M6 AMX-accelerated OnnxEmbeddingProvider "
+                "PyTorch not found in venv; using AMX-accelerated OnnxEmbeddingProvider "
                 f"(model_path={model_path}, cpu_threads={config.get('cpu_threads', 8)})"
             )
             return OnnxEmbeddingProvider(
@@ -704,10 +710,7 @@ def create_provider(config: dict) -> EmbeddingProvider:
 
     if mode == "onnx":
         return OnnxEmbeddingProvider(
-            model_path=config.get(
-                "model_path",
-                "/Users/akari/Developer/AI-Tools-Windows-20261103/models/bge-m3-onnx-fp32",
-            ),
+            model_path=config.get("model_path") or os.path.join(_default_hf_cache_dir(), "bge-m3-onnx-fp32"),
             model_name=config.get("model", "BAAI/bge-m3"),
             device=config.get("device", "cpu"),
             max_length=int(config.get("max_length", 512)),

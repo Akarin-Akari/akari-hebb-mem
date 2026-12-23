@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 FTS5 tokenizer based on jieba for CJK (Chinese/Japanese/Korean) support.
 
@@ -9,8 +8,8 @@ Strategy: Application-level pre-tokenization.
 
 This gives best-in-class Chinese segmentation without C extensions.
 """
-import re
 import logging
+import re
 
 logger = logging.getLogger("akari-mem.tokenizer")
 
