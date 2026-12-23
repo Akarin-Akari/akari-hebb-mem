@@ -98,25 +98,41 @@ def _result_to_candidate(result: MemorySearchResult) -> dict[str, Any]:
     }
 
 
+def _search_sidecar_sync(
+    query_text: str,
+    *,
+    settings: Settings,
+    limit: int,
+    timeout: float,
+) -> list[dict[str, Any]]:
+    """Resolve knowledge exclusions and query the sidecar synchronously in a worker thread."""
+    excluded = excluded_knowledge_projects(settings, cwd=None)
+    return search_knowledge_sidecar(
+        query_text,
+        settings=settings,
+        limit=limit,
+        exclude_projects=excluded,
+        timeout=timeout,
+    )
+
+
 async def _search_sidecar_async(
     query_text: str,
     *,
     settings: Settings,
     limit: int,
-    exclude_projects: tuple[str, ...],
     timeout: float,
 ) -> list[dict[str, Any]]:
     """Run synchronous knowledge-sidecar search off the event loop with graceful fallback."""
-    if timeout <= 0 or limit <= 0:
+    if timeout <= 0 or limit <= 0 or not query_text.strip():
         return []
     try:
         raw = await asyncio.wait_for(
             asyncio.to_thread(
-                search_knowledge_sidecar,
+                _search_sidecar_sync,
                 query_text,
                 settings=settings,
                 limit=limit,
-                exclude_projects=exclude_projects,
                 timeout=timeout,
             ),
             timeout=timeout,
@@ -209,7 +225,6 @@ async def search_memories(
         query = query.model_copy(update=updates)
     t0 = time.perf_counter()
     if query.include_knowledge:
-        excluded = excluded_knowledge_projects(settings, cwd=None)
         timeout = float(settings.federated_timeout_seconds)
         response, kb_raw = await asyncio.gather(
             searcher.search(query),
@@ -217,7 +232,6 @@ async def search_memories(
                 query.query,
                 settings=settings,
                 limit=query.top_k,
-                exclude_projects=excluded,
                 timeout=timeout,
             ),
         )

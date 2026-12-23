@@ -82,10 +82,15 @@ def _make_kb_candidate(
     }
 
 
-@pytest.fixture
-def api_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Create an isolated FastAPI TestClient without touching any running service."""
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate HEBB_HOME to tmp_path so audit logs never write to the live user workspace."""
     monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+
+
+@pytest.fixture
+def api_client(tmp_path: Path):
+    """Create an isolated FastAPI TestClient without touching any running service."""
     config_path = tmp_path / "hebb.json"
     config_path.write_text(
         json.dumps(
@@ -345,6 +350,81 @@ async def test_search_router_sidecar_failure_and_timeout_degrade_gracefully(
 
     assert elapsed < 0.6
     assert [r.memory.id for r in resp_timeout.results] == ["hebb-safe"]
+
+
+@pytest.mark.asyncio
+async def test_excluded_knowledge_projects_runs_in_worker_thread_and_degrades_gracefully(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hebb_hit = _make_hebb_result("hebb-primary", "Primary Hebb hit survives exclusion errors", score=0.91)
+    searcher = AsyncMock()
+    searcher.search.return_value = SearchResponse(results=[hebb_hit], related=[])
+    store = AsyncMock()
+
+    loop_thread_id = threading.get_ident()
+    observed_thread_ids: list[int] = []
+
+    def tracking_exclusions(settings: Settings, cwd: Any = None) -> tuple[str, ...]:
+        observed_thread_ids.append(threading.get_ident())
+        return ("excluded-repo",)
+
+    monkeypatch.setattr(search_router, "excluded_knowledge_projects", tracking_exclusions)
+    monkeypatch.setattr(
+        search_router,
+        "search_knowledge_sidecar",
+        lambda *_args, **_kwargs: [_make_kb_candidate(12, "Worker thread KB hit", score=0.84)],
+    )
+    resp_ok = await search_router.search_memories(
+        query=MemoryQuery(query="worker-thread", top_k=4, include_knowledge=True),
+        searcher=searcher,
+        settings=Settings(federated_timeout_seconds=1.0),
+        store=store,
+    )
+    assert len(observed_thread_ids) == 1
+    assert observed_thread_ids[0] != loop_thread_id
+    assert [r.memory.id for r in resp_ok.results] == ["hebb-primary", "akari:12"]
+
+    # Audit log must be written inside the isolated HEBB_HOME tmp_path, never the live workspace.
+    audit_file = tmp_path / "logs" / "search_audit.jsonl"
+    assert audit_file.exists()
+    assert "worker-thread" in audit_file.read_text(encoding="utf-8")
+
+    # 1. OSError (e.g. symlink loop during Path.resolve) degrades gracefully to Hebb results.
+    def failing_exclusions(settings: Settings, cwd: Any = None) -> tuple[str, ...]:
+        raise OSError("symlink loop")
+
+    monkeypatch.setattr(search_router, "excluded_knowledge_projects", failing_exclusions)
+    resp_err = await search_router.search_memories(
+        query=MemoryQuery(query="symlink-error", top_k=4, include_knowledge=True),
+        searcher=searcher,
+        settings=Settings(federated_timeout_seconds=1.0),
+        store=store,
+    )
+    assert [r.memory.id for r in resp_err.results] == ["hebb-primary"]
+
+    # 2. Slow exclusion scan obeys federated_timeout_seconds and degrades gracefully.
+    release = threading.Event()
+
+    def slow_exclusions(settings: Settings, cwd: Any = None) -> tuple[str, ...]:
+        release.wait(timeout=2.0)
+        return ()
+
+    monkeypatch.setattr(search_router, "excluded_knowledge_projects", slow_exclusions)
+    try:
+        t0 = time.monotonic()
+        resp_timeout = await search_router.search_memories(
+            query=MemoryQuery(query="slow-exclusions", top_k=4, include_knowledge=True),
+            searcher=searcher,
+            settings=Settings(federated_timeout_seconds=0.05),
+            store=store,
+        )
+        elapsed = time.monotonic() - t0
+    finally:
+        release.set()
+
+    assert elapsed < 0.6
+    assert [r.memory.id for r in resp_timeout.results] == ["hebb-primary"]
 
 
 @pytest.mark.asyncio
