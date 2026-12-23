@@ -50,6 +50,10 @@ async def create_embedder(settings: Settings) -> EmbeddingProvider:
 
     if provider == "api":
         return await _create_api_embedder(settings)
+    elif provider == "knowledge":
+        from hebb.embedding.knowledge import KnowledgeEmbedder
+
+        return KnowledgeEmbedder(settings)
     else:
         return _create_local_embedder(settings)
 

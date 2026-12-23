@@ -56,9 +56,20 @@ class Settings(BaseModel):
 
     # Embedding
     embedding_enabled: bool = Field(default=True, description="Set false to disable vector search")
-    embedding_provider: str = Field(default="local", description="'local' (sentence-transformers) or 'api' (cloud)")
+    embedding_provider: str = Field(
+        default="local",
+        description="'local' (sentence-transformers), 'api' (cloud), or 'knowledge' (akari_mem sidecar)",
+    )
     embedding_model: str = Field(default="all-MiniLM-L6-v2", description="Model name or litellm model ID")
     embedding_dim: int = Field(default=384, description="Auto-detected at startup")
+    akari_mem_url: str = Field(
+        default="http://127.0.0.1:37801",
+        description="Base URL for the akari_mem knowledge sidecar HTTP service",
+    )
+    akari_mem_db_path: str | None = Field(
+        default=None,
+        description="Optional path override for the akari_mem SQLite database",
+    )
     embedding_api_key: str | None = Field(
         default=None, description="API key for cloud embedding (falls back to llm_api_key)"
     )

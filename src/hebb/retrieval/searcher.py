@@ -165,7 +165,7 @@ class MemorySearcher:
             if not groups:
                 search = self._vector_search if vector else self._keyword_search
                 return await search(query.query, overfetch, query.partition_ids)
-            embedding = await self.embedder.embed(query.query) if vector else []
+            embedding = await self._query_vector(query.query) if vector else []
             if vector and not embedding:
                 return []
             channels = []
@@ -507,10 +507,31 @@ class MemorySearcher:
     # Path 1: Vector retrieval
     # ------------------------------------------------------------------
 
+    async def _query_vector(self, query_text: str) -> list[float]:
+        """Compute a query embedding, preferring ``embed_query`` when available.
+
+        Providers such as :class:`~hebb.embedding.knowledge.KnowledgeEmbedder`
+        expose a fail-open ``embed_query`` method that returns ``[]`` when the
+        sidecar is unreachable, allowing callers to fall back to pure FTS5
+        keyword search without raising.
+
+        Args:
+            query_text: Query string to embed.
+
+        Returns:
+            Query vector, or ``[]`` when embedding is unavailable.
+        """
+        embed_query = getattr(self.embedder, "embed_query", None)
+        if callable(embed_query):
+            vector = await embed_query(query_text)
+        else:
+            vector = await self.embedder.embed(query_text)
+        return list(vector) if vector else []
+
     async def _vector_search(
         self, query: str, top_k: int, partition_ids: list[str] | None
     ) -> list[tuple[Memory, float]]:
-        embedding = await self.embedder.embed(query)
+        embedding = await self._query_vector(query)
         if not embedding:
             return []
         return await self.store.search_by_vector(
