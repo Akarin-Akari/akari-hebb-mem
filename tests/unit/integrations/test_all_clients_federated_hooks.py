@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -12,6 +13,8 @@ import httpx
 import pytest
 
 from akari_mem.tokenizer import tokenize_for_fts
+from hebb.config.loader import create_default_config, save_settings
+from hebb.config.settings import Settings
 from hebb.config.tracking import project_key
 from hebb.integrations.antigravity import hooks as agy_hooks
 from hebb.integrations.antigravity import observer as agy_observer
@@ -1104,3 +1107,423 @@ def test_audit_logging_preserves_service_down_and_per_source_telemetry(
     assert cc_events[-1][1]["hebb_down"] is True
     assert cc_events[-1][1]["hebb_count"] == 0
     assert cc_events[-1][1]["kb_count"] == 1
+
+
+def test_create_default_config_and_save_settings_preserve_hook_budgets_and_session_start_autostart(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Default hebb.json from create_default_config()/save_settings() must not collapse budgets to 2.5s or break auto-start."""
+    cfg_path = tmp_path / "hebb.json"
+    create_default_config(cfg_path)
+    dumped = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert dumped["federated_timeout_seconds"] == 2.5
+
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "1")
+    monkeypatch.setattr(cc_recall, "write_audit_event", lambda *_a, **_kw: None)
+    monkeypatch.setattr(agy_hooks, "write_audit_event", lambda *_a, **_kw: None)
+    monkeypatch.setattr(agy_hooks, "_log_pre", lambda *_a, **_kw: None)
+
+    recorded: list[tuple[str, float, float | None, bool | None]] = []
+
+    def _spy_federated(
+        label: str,
+        client_calls: list[tuple[float, bool | None]],
+    ) -> Any:
+        def _inner(
+            query: str,
+            *,
+            hebb_fetcher: Any,
+            settings: Any,
+            cwd: Any = None,
+            limit: int = 5,
+            timeout: float | None = None,
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            hebb_fetcher()
+            c_timeout, c_auto = client_calls[-1]
+            recorded.append((label, c_timeout, timeout, c_auto))
+            return [], []
+
+        return _inner
+
+    cc_calls: list[tuple[float, bool | None]] = []
+    monkeypatch.setattr(
+        cc_recall,
+        "get_client",
+        lambda timeout=10.0, *, auto_start=None: (
+            cc_calls.append((float(timeout), auto_start)),
+            _FakeHebbClient({"results": []}),
+        )[1],
+    )
+
+    # All 4 hooks keep their full budgets with create_default_config()-generated hebb.json.
+    monkeypatch.setattr(cc_recall, "federated_recall", _spy_federated("cc_prompt", cc_calls))
+    monkeypatch.setattr(cc_recall, "read_hook_input", lambda: {"session_id": "s1", "prompt": "default config test"})
+    cc_recall.handle_prompt()
+
+    monkeypatch.setattr(cc_recall, "federated_recall", _spy_federated("cc_session_start", cc_calls))
+    monkeypatch.setattr(cc_recall, "read_hook_input", lambda: {"session_id": "s1"})
+    cc_recall.handle()
+
+    agy_calls: list[tuple[float, bool | None]] = []
+    monkeypatch.setattr(
+        agy_hooks,
+        "_fast_client",
+        lambda timeout=5.0: (agy_calls.append((float(timeout), None)), None)[1],
+    )
+    monkeypatch.setattr(agy_hooks, "federated_recall", _spy_federated("agy_session_start", agy_calls))
+    agy_hooks._run_recall("session_start", "pref", "conv-default", timeout=5.0)
+
+    monkeypatch.setattr(
+        agy_hooks,
+        "rewrite_query",
+        lambda context, prompt, timeout=4.0: RewriteDecision(
+            need_memory=True,
+            domain="tech_eng",
+            query="default config observed",
+            status="ok",
+            elapsed_ms=3.0,
+        ),
+    )
+    monkeypatch.setattr(agy_hooks, "federated_recall", _spy_federated("agy_observed", agy_calls))
+    agy_hooks._run_observed_recall("default config observed", "", "conv-default")
+
+    assert recorded == [
+        ("cc_prompt", 4.0, 4.0, False),
+        ("cc_session_start", 20.0, 20.0, True),
+        ("agy_session_start", 5.0, 5.0, None),
+        ("agy_observed", 11.0, 11.0, None),
+    ]
+
+    # save_settings(Settings()) also preserves hook budgets instead of collapsing to 2.5s.
+    save_settings(Settings(), config_path=cfg_path)
+    recorded.clear()
+    monkeypatch.setattr(cc_recall, "federated_recall", _spy_federated("cc_ss_saved", cc_calls))
+    monkeypatch.setattr(cc_recall, "read_hook_input", lambda: {"session_id": "s1"})
+    cc_recall.handle()
+    assert recorded == [("cc_ss_saved", 20.0, 20.0, True)]
+
+
+def test_session_start_autostart_decoupled_from_explicit_federated_timeout_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """SessionStart invokes ensure_service_running() with default hebb.json AND when federated_timeout_seconds <= 5."""
+    cfg_path = tmp_path / "hebb.json"
+    create_default_config(cfg_path)
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "1")
+    monkeypatch.setattr(cc_recall, "write_audit_event", lambda *_a, **_kw: None)
+    monkeypatch.setattr("hebb.retrieval.federated.search_knowledge_sidecar", lambda *_a, **_kw: [])
+
+    ensure_calls: list[dict[str, float]] = []
+    probe_calls: list[tuple[str | None, float]] = []
+    monkeypatch.setattr(cc_client, "resolve_base_url", lambda: "http://127.0.0.1:58321")
+    monkeypatch.setattr(
+        cc_client,
+        "is_server_running",
+        lambda url=None, *, timeout=3.0: (probe_calls.append((url, timeout)), False)[1],
+    )
+    monkeypatch.setattr(
+        cc_client,
+        "ensure_service_running",
+        lambda *, wait_seconds=15.0, probe_timeout=3.0: (
+            ensure_calls.append({"wait_seconds": wait_seconds, "probe_timeout": probe_timeout}),
+            False,
+        )[1],
+    )
+
+    # 1. Default hebb.json (create_default_config): SessionStart keeps 20s budget -> wait_seconds=10.0.
+    monkeypatch.setattr(cc_recall, "read_hook_input", lambda: {"session_id": "s1"})
+    cc_recall.handle()
+    assert ensure_calls == [{"wait_seconds": 10.0, "probe_timeout": 1.0}]
+    assert probe_calls == []
+
+    # 2. Explicit federated_timeout_seconds=1.8 in hebb.json: SessionStart STILL calls ensure_service_running.
+    ensure_calls.clear()
+    cfg_path.write_text(json.dumps({"federated_timeout_seconds": 1.8}), encoding="utf-8")
+    cc_recall.handle()
+    assert ensure_calls == [{"wait_seconds": 0.9, "probe_timeout": 0.2}]
+    assert probe_calls == []
+
+    # 3. UserPromptSubmit NEVER calls ensure_service_running even with explicit auto_start=False.
+    ensure_calls.clear()
+    monkeypatch.setattr(cc_recall, "read_hook_input", lambda: {"session_id": "s1", "prompt": "check fast probe"})
+    cc_recall.handle_prompt()
+    assert ensure_calls == []
+    assert probe_calls == [("http://127.0.0.1:58321", 0.5)]
+
+    # 4. Direct get_client(auto_start=...) overrides timeout heuristic in both directions.
+    ensure_calls.clear()
+    probe_calls.clear()
+    with pytest.raises(httpx.ConnectError):
+        cc_client.get_client(timeout=2.5, auto_start=True)
+    assert ensure_calls == [{"wait_seconds": 1.25, "probe_timeout": 0.25}]
+    assert probe_calls == []
+
+    ensure_calls.clear()
+    with pytest.raises(httpx.ConnectError):
+        cc_client.get_client(timeout=20.0, auto_start=False)
+    assert ensure_calls == []
+    assert probe_calls == [("http://127.0.0.1:58321", 0.5)]
+
+
+def test_hung_hebb_search_timeout_reports_hebb_down_and_avoids_raw_holder_race(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Timed-out Hebb search inside federated_recall logs hebb_down=True and never misclassifies as session_dominant."""
+    (tmp_path / "hebb.json").write_text(json.dumps({"federated_timeout_seconds": 0.1}), encoding="utf-8")
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "1")
+
+    kb_hit = normalize_akari_record(
+        {
+            "id": 81,
+            "title": "Timeout Resilience Note",
+            "text": "Sidecar hit survives hung Hebb search",
+            "tags": "hebb",
+            "project": "claude-code-tools",
+            "score": 0.89,
+        }
+    )
+
+    # 1. Claude Code _recall_and_print: hung Hebb search -> service_down + hebb_down=True + hebb_timed_out=True
+    release_cc = threading.Event()
+
+    class _HungHebbClient:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def post(self, path: str, json: dict[str, Any] | None = None) -> _FakeHebbResponse:
+            release_cc.wait(timeout=2.0)
+            return _FakeHebbResponse({"results": []})
+
+        def close(self) -> None:
+            self.closed = True
+
+    cc_events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(cc_recall, "write_audit_event", lambda ev, payload: cc_events.append((ev, payload)))
+    monkeypatch.setattr(cc_recall, "get_client", lambda timeout=4.0: _HungHebbClient())
+    monkeypatch.setattr("hebb.retrieval.federated.search_knowledge_sidecar", lambda *_a, **_kw: [])
+    monkeypatch.setattr(cc_recall, "read_hook_input", lambda: {"session_id": "s1", "prompt": "hung search check"})
+
+    try:
+        cc_recall.handle_prompt()
+        assert cc_events[-1][0] == "pre_invocation"
+        assert cc_events[-1][1]["outcome"] == "service_down"
+        assert cc_events[-1][1]["hebb_down"] is True
+        assert cc_events[-1][1]["hebb_timed_out"] is True
+
+        # With sidecar hit available, KB hit still renders while reporting hebb_down=True.
+        monkeypatch.setattr("hebb.retrieval.federated.search_knowledge_sidecar", lambda *_a, **_kw: [kb_hit])
+        cc_recall.handle_prompt()
+        assert "Sidecar hit survives hung Hebb search" in capsys.readouterr().out
+        assert cc_events[-1][1]["outcome"] == "injected"
+        assert cc_events[-1][1]["hebb_down"] is True
+        assert cc_events[-1][1]["hebb_timed_out"] is True
+        assert cc_events[-1][1]["kb_count"] == 1
+    finally:
+        release_cc.set()
+
+    # 2. Antigravity _run_recall: hung Hebb search -> skipped_service_down + hebb_down=True
+    release_agy_ss = threading.Event()
+
+    class _HungAgyClient:
+        def post(self, path: str, json: dict[str, Any] | None = None) -> _FakeHebbResponse:
+            release_agy_ss.wait(timeout=2.0)
+            return _FakeHebbResponse({"results": []})
+
+        def close(self) -> None:
+            return None
+
+    agy_events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(agy_hooks, "write_audit_event", lambda ev, payload: agy_events.append((ev, payload)))
+    monkeypatch.setattr(agy_hooks, "_fast_client", lambda timeout=5.0: _HungAgyClient())
+    monkeypatch.setattr("hebb.retrieval.federated.search_knowledge_sidecar", lambda *_a, **_kw: [])
+    try:
+        assert agy_hooks._run_recall("session_start", "pref", "conv-hung-ss", timeout=5.0) == {}
+        assert agy_events[-1][1]["decision"] == "skipped_service_down"
+        assert agy_events[-1][1]["hebb_down"] is True
+        assert agy_events[-1][1]["hebb_timed_out"] is True
+    finally:
+        release_agy_ss.set()
+
+    # 3. Antigravity _run_observed_recall: hung Hebb returning current-session raw hit after timeout
+    # must NOT misclassify as skipped_current_session_dominant.
+    release_agy_obs = threading.Event()
+    current_session_hit = {
+        "score": 0.95,
+        "relevance_score": 0.90,
+        "memory": {
+            "id": "cur-late-1",
+            "partition_id": "mem_hippocampus",
+            "content": "Current session turn finished too late",
+            "tags": [],
+            "metadata": {"session_id": "conv-hung-obs"},
+        },
+    }
+    cross_late_hit = {
+        "score": 0.85,
+        "relevance_score": 0.80,
+        "memory": {
+            "id": "cross-late-1",
+            "partition_id": "mem_semantic",
+            "content": "Cross-session memory finished too late",
+            "tags": ["hebb"],
+            "metadata": {"session_id": "other-session"},
+        },
+    }
+
+    class _HungObsClient:
+        def post(self, path: str, json: dict[str, Any] | None = None) -> _FakeHebbResponse:
+            release_agy_obs.wait(timeout=2.0)
+            return _FakeHebbResponse({"results": [current_session_hit, cross_late_hit]})
+
+        def close(self) -> None:
+            return None
+
+    pre_events: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        agy_hooks,
+        "_log_pre",
+        lambda conv, decision, **extra: pre_events.append((conv, decision, extra)),
+    )
+    monkeypatch.setattr(agy_hooks, "_fast_client", lambda timeout=11.0: _HungObsClient())
+    monkeypatch.setattr(
+        agy_hooks,
+        "rewrite_query",
+        lambda context, prompt, timeout=4.0: RewriteDecision(
+            need_memory=True,
+            domain="tech_eng",
+            query="hung observed timeout",
+            status="ok",
+            elapsed_ms=5.0,
+        ),
+    )
+    monkeypatch.setattr("hebb.retrieval.federated.search_knowledge_sidecar", lambda *_a, **_kw: [])
+    try:
+        assert agy_hooks._run_observed_recall("hung observed timeout", "", "conv-hung-obs") == {}
+        assert pre_events[-1][1] == "skipped_service_down"
+        assert pre_events[-1][2]["hebb_down"] is True
+        assert pre_events[-1][2]["hebb_timed_out"] is True
+    finally:
+        release_agy_obs.set()
+
+    # 4. Direct tracker race test: late record_success before OR after finalize([]) discards raw_hits.
+    tracker_after = cc_recall._HebbBranchTracker()
+    raw_a, down_a, timed_out_a, _ = tracker_after.finalize([])
+    assert raw_a == []
+    assert down_a is True
+    assert timed_out_a is True
+    assert tracker_after.record_success([cross_late_hit], [current_session_hit, cross_late_hit]) == []
+
+    tracker_window = cc_recall._HebbBranchTracker()
+    # Simulates daemon thread recording non-empty cross_hits in the 1us window after federated_recall timed out with [].
+    tracker_window.record_success([cross_late_hit], [current_session_hit, cross_late_hit])
+    raw_w, down_w, timed_out_w, _ = tracker_window.finalize([])
+    assert raw_w == []
+    assert down_w is True
+    assert timed_out_w is True
+
+
+def test_antigravity_observed_recall_malformed_hebb_scores_preserve_sidecar_hits(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Malformed Hebb score/relevance_score values must not crash _run_observed_recall or drop valid sidecar hits."""
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "1")
+
+    pre_events: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        agy_hooks,
+        "_log_pre",
+        lambda conv, decision, **extra: pre_events.append((conv, decision, extra)),
+    )
+
+    malformed_raw = [
+        {
+            "score": "nan-text",
+            "relevance_score": "bad-rel",
+            "memory": {
+                "id": "cur-bad-1",
+                "partition_id": "mem_hippocampus",
+                "content": "Malformed current session hit",
+                "tags": [],
+                "metadata": {"session_id": "conv-malformed"},
+            },
+        },
+        {
+            "score": "nan-text",
+            "relevance_score": {"unexpected": 1},
+            "memory": {
+                "id": "cross-bad-1",
+                "partition_id": "mem_semantic",
+                "content": "Malformed cross-session hit",
+                "tags": ["hebb"],
+                "metadata": {"session_id": "other-session"},
+            },
+        },
+        {
+            "score": "nan",
+            "relevance_score": "inf",
+            "memory": {
+                "id": "cross-nonfinite-1",
+                "partition_id": "mem_semantic",
+                "content": "Non-finite score cross-session hit",
+                "tags": ["hebb"],
+                "metadata": {"session_id": "other-session"},
+            },
+        },
+    ]
+
+    # Direct check on _is_current_session_dominant with malformed scores.
+    assert agy_hooks._is_current_session_dominant(malformed_raw, malformed_raw[1:], "conv-malformed") is False
+
+    valid_sidecar = normalize_akari_record(
+        {
+            "id": 92,
+            "title": "Healthy Sidecar Hit",
+            "text": "Valid akari_mem note survives malformed Hebb scores",
+            "tags": "hebb,rerank",
+            "project": "claude-code-tools",
+            "score": 0.91,
+        }
+    )
+
+    monkeypatch.setattr(agy_hooks, "_fast_client", lambda timeout=11.0: _FakeHebbClient({"results": malformed_raw}))
+    monkeypatch.setattr(
+        agy_hooks,
+        "rewrite_query",
+        lambda context, prompt, timeout=4.0: RewriteDecision(
+            need_memory=True,
+            domain="tech_eng",
+            query="Hebb malformed score isolation",
+            status="ok",
+            elapsed_ms=6.0,
+        ),
+    )
+    monkeypatch.setattr("hebb.retrieval.federated.search_knowledge_sidecar", lambda *_a, **_kw: [valid_sidecar])
+
+    seen_pools: list[list[dict[str, Any]]] = []
+
+    def _fake_judge(
+        context: str, prompt: str, pool: list[dict[str, Any]], max_keep: int = 2, timeout: float = 4.0
+    ) -> JudgeDecision:
+        seen_pools.append(list(pool))
+        return JudgeDecision(kept_indices=[0], topic="Hebb isolation", reason="valid hit", status="ok", elapsed_ms=4.0)
+
+    monkeypatch.setattr(agy_hooks, "judge_memories", _fake_judge)
+
+    injection = agy_hooks._run_observed_recall("Hebb malformed score test", "", "conv-malformed", cwd=str(tmp_path))
+    assert injection, "Valid sidecar hit must be injected despite malformed Hebb scores"
+    sys_msg = injection["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[akari_mem id=akari:92]" in sys_msg
+    assert "Valid akari_mem note survives malformed Hebb scores" in sys_msg
+    assert len(seen_pools) == 1
+    assert [item["memory"]["id"] for item in seen_pools[0]] == ["akari:92"]
+    assert pre_events[-1][1] == "injected"
+    assert pre_events[-1][1] != "error"

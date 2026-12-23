@@ -266,7 +266,10 @@ def judge_memories(
             meta_parts.append(f"proj={orig_proj}")
         if tags:
             meta_parts.append("tags=" + ",".join(tags))
-        score = float(item.get("score", 0) or 0)
+        try:
+            score = float(item.get("score", 0) or 0)
+        except (TypeError, ValueError):
+            score = 0.0
         preview = re.sub(r"\s+", " ", str(mem.get("content") or "")).strip()[:_CANDIDATE_PREVIEW_CHARS]
         cand_lines.append(f"{idx}. [{' | '.join(meta_parts)}] (score={score:.2f}) {preview}")
 

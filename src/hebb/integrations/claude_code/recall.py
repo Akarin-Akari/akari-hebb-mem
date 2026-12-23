@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
+import math
 import os
 import re
 import sys
+import threading
 from typing import Any
 
 import httpx
@@ -15,6 +18,7 @@ from hebb.config.settings import Settings
 from hebb.config.workspace import resolve_workspace
 from hebb.ingest.noise import is_greeting_only, strip_noise
 from hebb.integrations.claude_code._client import (
+    _FAST_PROBE_ONLY_MAX_TIMEOUT,
     get_client,
     read_hook_input,
     resolve_session_id,
@@ -45,6 +49,84 @@ _DOMINANT_SCORE_GAP = 0.15
 # aligned with the Antigravity pipeline (2500 chars) so consolidated memories
 # render intact while bounding extreme raw turns.
 _MAX_INJECT_CHARS = 2500
+_DEFAULT_FEDERATED_TIMEOUT = float(Settings.model_fields["federated_timeout_seconds"].default)
+
+
+class _HebbBranchTracker:
+    """Thread-safe completion, failure, and raw-hit tracker for a federated Hebb branch.
+
+    Prevents late-finishing daemon threads from racing with post-deadline reads
+    after :func:`federated_recall` returns on timeout.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
+        self._down = False
+        self._completed = False
+        self._error: str | None = None
+        self._raw: list[dict[str, Any]] = []
+        self._cross_count: int | None = None
+
+    def mark_down(self, error: str | None = None) -> None:
+        """Record an explicit Hebb connection or search failure before deadline."""
+        with self._lock:
+            if not self._closed:
+                self._down = True
+                if error:
+                    self._error = error
+
+    def record_success(
+        self,
+        cross_hits: list[dict[str, Any]],
+        raw_hits: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Record completed Hebb results unless the caller already finalized on timeout."""
+        with self._lock:
+            if self._closed:
+                return []
+            self._completed = True
+            self._cross_count = len(cross_hits)
+            if raw_hits is not None:
+                self._raw = list(raw_hits)
+            return cross_hits
+
+    @property
+    def down(self) -> bool:
+        """Return whether an explicit Hebb failure was recorded."""
+        with self._lock:
+            return self._down
+
+    def finalize(self, hebb_hits: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool, bool, str | None]:
+        """Close the branch after ``federated_recall`` returns and snapshot its outcome.
+
+        Returns:
+            Tuple ``(raw_hits, hebb_down, hebb_timed_out, hebb_error)``.
+            ``raw_hits`` is populated only when Hebb actually completed before
+            the shared deadline.
+        """
+        with self._lock:
+            self._closed = True
+            completed_in_time = self._completed and (self._cross_count is None or len(hebb_hits) == self._cross_count)
+            down = self._down
+            error = self._error
+            raw = list(self._raw) if completed_in_time else []
+
+        timed_out = (not completed_in_time) and (not down) and (not hebb_hits)
+        hebb_down = down or timed_out
+        return raw, hebb_down, timed_out, error
+
+
+def _open_hebb_client(timeout: float, *, auto_start: bool) -> httpx.Client:
+    """Open a Hebb HTTP client, forwarding ``auto_start`` when supported by ``get_client``."""
+    supports_auto_start = False
+    try:
+        supports_auto_start = "auto_start" in inspect.signature(get_client).parameters
+    except (TypeError, ValueError):
+        supports_auto_start = False
+    if supports_auto_start:
+        return get_client(timeout=timeout, auto_start=auto_start)
+    return get_client(timeout=timeout)
 
 
 def _is_recall_worthy(prompt: str) -> bool:
@@ -80,6 +162,7 @@ def handle() -> None:
         timeout=20,
         cwd=hook_input.get("cwd"),
         event_name="session_start",
+        auto_start=True,
     )
 
 
@@ -106,6 +189,7 @@ def handle_prompt() -> None:
         timeout=4.0,
         cwd=hook_input.get("cwd"),
         event_name="pre_invocation",
+        auto_start=False,
     )
 
 
@@ -192,16 +276,21 @@ def _load_federated_settings() -> tuple[bool, Settings]:
 def _resolve_hook_budget(timeout: float, settings: Settings) -> float:
     """Resolve an aligned hook/federated timeout budget in seconds.
 
-    Uses the hook's own ``timeout`` by default so slow-but-valid Hebb searches
-    (e.g. local cross-encoder rerank or adaptive over-fetch) are not silently
-    cut off at the generic 2.5s ``federated_timeout_seconds`` default while the
-    HTTP client remains open longer. When ``federated_timeout_seconds`` is
-    explicitly configured in ``hebb.json``, bounds both Hebb and federated
-    recall to ``min(timeout, settings.federated_timeout_seconds)``.
+    Uses the hook's own ``timeout`` by default — including when ``hebb.json``
+    was created by :func:`create_default_config` or :func:`save_settings` and
+    therefore serializes the unmodified ``federated_timeout_seconds`` default
+    (``2.5``) — so slow-but-valid Hebb searches (e.g. local cross-encoder
+    rerank or adaptive over-fetch) are not silently collapsed to 2.5s.
+
+    When ``federated_timeout_seconds`` is explicitly customized to a non-default
+    value in ``hebb.json``, bounds both Hebb and federated recall to
+    ``min(timeout, settings.federated_timeout_seconds)``.
     """
     budget = float(timeout)
     if "federated_timeout_seconds" in settings.model_fields_set:
-        budget = min(budget, float(settings.federated_timeout_seconds))
+        configured = float(settings.federated_timeout_seconds)
+        if not math.isclose(configured, _DEFAULT_FEDERATED_TIMEOUT, rel_tol=0.0, abs_tol=1e-9):
+            budget = min(budget, configured)
     return budget
 
 
@@ -212,6 +301,7 @@ def _recall_and_print(
     *,
     cwd: str | None = None,
     event_name: str = "pre_invocation",
+    auto_start: bool | None = None,
 ) -> None:
     """Shared federated search → filter → emit pipeline for both hooks.
 
@@ -230,29 +320,27 @@ def _recall_and_print(
         cwd: Optional working directory for repository scoping and denylist
             resolution.
         event_name: Audit event label (``session_start`` or ``pre_invocation``).
+        auto_start: Explicit override for OS service auto-start eligibility.
+            ``None`` preserves the default ``timeout > 5.0`` heuristic.
     """
-    raw_holder: list[list[dict[str, Any]]] = []
-    hebb_state: dict[str, Any] = {"down": False, "error": None, "completed": False}
+    tracker = _HebbBranchTracker()
 
     try:
         kb_enabled, settings = _load_federated_settings()
         budget = _resolve_hook_budget(timeout, settings)
+        allow_auto_start = timeout > _FAST_PROBE_ONLY_MAX_TIMEOUT if auto_start is None else auto_start
 
         def _hebb_fetcher() -> list[dict[str, Any]]:
             try:
-                client = get_client(timeout=budget)
+                client = _open_hebb_client(budget, auto_start=allow_auto_start)
             except Exception as exc:
-                hebb_state["down"] = True
-                hebb_state["error"] = str(exc)
+                tracker.mark_down(str(exc))
                 raise
             try:
                 raw_hits, cross_hits = _fetch_raw_and_cross(client, query, current_session_id, cwd)
-                raw_holder.append(raw_hits)
-                hebb_state["completed"] = True
-                return cross_hits
+                return tracker.record_success(cross_hits, raw_hits)
             except Exception as exc:
-                hebb_state["down"] = True
-                hebb_state["error"] = str(exc)
+                tracker.mark_down(str(exc))
                 raise
             finally:
                 client.close()
@@ -266,8 +354,7 @@ def _recall_and_print(
             timeout=budget,
         )
 
-        raw = raw_holder[0] if raw_holder else []
-        hebb_down = bool(hebb_state["down"])
+        raw, hebb_down, hebb_timed_out, hebb_error = tracker.finalize(hebb_hits)
         hebb_suppressed: str | None = None
 
         if _skip_current_session_dominant(raw, hebb_hits, current_session_id):
@@ -305,6 +392,10 @@ def _recall_and_print(
             "kb_count": len(kb_hits),
             "hebb_down": hebb_down,
         }
+        if hebb_timed_out:
+            telemetry["hebb_timed_out"] = True
+        if hebb_error:
+            telemetry["hebb_error"] = hebb_error
         if hebb_suppressed:
             telemetry["hebb_suppressed"] = hebb_suppressed
 
@@ -347,7 +438,7 @@ def _recall_and_print(
                 "session_id": current_session_id,
                 "query": query[:200],
                 "error": str(exc),
-                "hebb_down": bool(hebb_state["down"]),
+                "hebb_down": tracker.down,
             },
         )
 
