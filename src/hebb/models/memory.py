@@ -106,6 +106,10 @@ class MemoryQuery(BaseModel):
     final_min_score: float = Field(default=0.0, ge=0.0, le=1.0)
     engineering_project: str | None = None
     strict_recall: bool = Field(default=False, description="Apply the server's configured recall_min_score floor")
+    include_knowledge: bool = Field(
+        default=False,
+        description="Opt-in federated search across the akari_mem knowledge sidecar",
+    )
     # Context window expansion: when a top result has session_id+turn
     # metadata, also pull this many *adjacent* turns from the same
     # session and return them via SearchResponse.related. The hit memory
