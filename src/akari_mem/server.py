@@ -110,8 +110,8 @@ _client = get_client(config)
 
 
 def _ensure_daemon() -> bool:
-    """Lazy ensure daemon running. Called at startup AND from each tool as safety net."""
-    return _client.ensure_running(auto_spawn=True)
+    """Lazy ensure daemon running. Called at startup and pre-flight before mutating tools."""
+    return _client.ensure_running()
 
 
 # ──────────────────────────────────────────────────────────────
@@ -252,6 +252,8 @@ async def save_memory(title: str, text: str, tags: str = "", project: str = "") 
 
     def _impl() -> str:
         try:
+            if not _ensure_daemon():
+                return _err_text("[daemon error]", DaemonError(f"Daemon unreachable at {_client.base_url}"))
             result = _client.save_memory(
                 title=title,
                 text=text,
@@ -311,6 +313,8 @@ async def delete_memory(memory_id: int) -> str:
 
     def _impl() -> str:
         try:
+            if not _ensure_daemon():
+                return _err_text("[daemon error]", DaemonError(f"Daemon unreachable at {_client.base_url}"))
             result = _client.delete_memory(memory_id)
         except DaemonError as e:
             return _err_text("[daemon error]", e)
@@ -353,6 +357,8 @@ async def update_memory(
         if not fields:
             return "No fields to update. Provide at least one of: title, text, tags, project."
         try:
+            if not _ensure_daemon():
+                return _err_text("[daemon error]", DaemonError(f"Daemon unreachable at {_client.base_url}"))
             result = _client.update_memory(memory_id, **fields)
         except DaemonError as e:
             if "404" in str(e):

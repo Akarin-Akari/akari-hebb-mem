@@ -9,6 +9,7 @@ import copy
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +76,7 @@ def _load_user_config_file() -> dict[str, Any]:
 
 
 def resolve_config(user_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Merge env vars and defaults into user config without overriding explicit choices.
+    """Merge env vars, user config, and defaults with priority ENV > .env > config.json > defaults.
 
     Args:
         user_cfg: Optional raw config dictionary. When ``None``, loads
@@ -97,17 +98,20 @@ def resolve_config(user_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             data_dir = raw_data_dir
         else:
             data_dir = str(kb_home / "data")
+    data_dir = os.path.expanduser(data_dir)
     if not os.path.isabs(data_dir):
         data_dir = str(kb_home / data_dir)
     cfg["data_dir"] = data_dir
 
-    # Daemon settings: preserve user-specified host/port, default port to 37801
+    # Daemon settings: ENV override (AKARI_MEM_PORT) > user config > default port 37801
     raw_daemon = cfg.get("daemon")
     daemon: dict[str, Any] = dict(raw_daemon) if isinstance(raw_daemon, dict) else {}
     daemon.setdefault("host", DEFAULT_DAEMON_HOST)
-    if "port" not in daemon or daemon["port"] is None:
-        env_port = os.environ.get("AKARI_MEM_PORT", "").strip()
-        daemon["port"] = int(env_port) if env_port else DEFAULT_DAEMON_PORT
+    env_port = os.environ.get("AKARI_MEM_PORT", "").strip()
+    if env_port:
+        daemon["port"] = int(env_port)
+    elif "port" not in daemon or daemon["port"] is None:
+        daemon["port"] = DEFAULT_DAEMON_PORT
     else:
         daemon["port"] = int(daemon["port"])
     cfg["daemon"] = daemon
@@ -135,6 +139,7 @@ def resolve_config(user_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     # Model cache directory (AKARI_MODEL_CACHE takes priority over HF_HOME; never overrides explicit cache_dir)
     cache_dir = os.environ.get("AKARI_MODEL_CACHE", "").strip() or os.environ.get("HF_HOME", "").strip()
     if cache_dir:
+        cache_dir = os.path.expanduser(cache_dir)
         if "cache_dir" not in emb:
             emb["cache_dir"] = cache_dir
         if "cache_dir" not in rnk:
@@ -152,15 +157,16 @@ def _init_from_example(filename: str) -> bool:
     example = os.path.join(_PROJECT_ROOT, f"{filename}.example")
     if not os.path.exists(target) and os.path.exists(example):
         shutil.copy2(example, target)
-        print(f"[akari-mem] Initialized '{filename}' from '{filename}.example' (please review it)")
+        print(
+            f"[akari-mem] Initialized '{filename}' from '{filename}.example' (please review it)",
+            file=sys.stderr,
+        )
         return True
     return False
 
 
 def setup() -> None:
     """One-call init: copy example templates if present, load .env, setup extra lib path."""
-    import sys
-
     # Auto-initialize config files from .example templates on first run
     _init_from_example(".env")
     _init_from_example("config.json")
