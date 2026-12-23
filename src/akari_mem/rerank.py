@@ -61,9 +61,7 @@ def _resolve_hf_snapshot(model_name: str, cache_dir: str | None) -> str:
         os.path.join(cache_dir, "hub", repo_dir, "snapshots"),
     ):
         if os.path.isdir(snap_root):
-            snaps = sorted(
-                d for d in os.listdir(snap_root) if os.path.isdir(os.path.join(snap_root, d))
-            )
+            snaps = sorted(d for d in os.listdir(snap_root) if os.path.isdir(os.path.join(snap_root, d)))
             for d in reversed(snaps):
                 cand = os.path.join(snap_root, d)
                 if os.path.exists(os.path.join(cand, "config.json")) and (
@@ -80,16 +78,13 @@ class Reranker(ABC):
     """Abstract base for rerankers."""
 
     @abstractmethod
-    def rerank(
-        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
-    ) -> list[dict[str, Any]]:
+    def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
         """Re-score and re-order documents by relevance to query."""
         ...
 
     @property
     @abstractmethod
-    def model_name(self) -> str:
-        ...
+    def model_name(self) -> str: ...
 
 
 class LocalReranker(Reranker):
@@ -170,8 +165,7 @@ class LocalReranker(Reranker):
                 from sentence_transformers import CrossEncoder
             except ImportError:
                 raise RuntimeError(
-                    "sentence-transformers not installed. "
-                    "Run: uv pip install torch sentence-transformers"
+                    "sentence-transformers not installed. Run: uv pip install torch sentence-transformers"
                 )
             try:
                 import torch
@@ -199,9 +193,7 @@ class LocalReranker(Reranker):
                 f"dtype={dtype_name}, max_length={self._max_length}"
             )
 
-    def rerank(
-        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
-    ) -> list[dict[str, Any]]:
+    def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
         self._load()
 
         if not documents:
@@ -262,9 +254,7 @@ class APIReranker(Reranker):
         self._api_key = api_key
         self._model_name = model_name
 
-    def rerank(
-        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
-    ) -> list[dict[str, Any]]:
+    def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
         import urllib.request
 
         doc_texts = [f"{d['title']}\n{d['text']}" for d in documents]
@@ -320,10 +310,7 @@ class FastEmbedReranker(Reranker):
     def _load(self):
         if self._model is None:
             use_cuda = self._device == "cuda"
-            logger.info(
-                f"Loading FastEmbed reranker: {self._model_name} "
-                f"on device={'cuda' if use_cuda else 'cpu'} ..."
-            )
+            logger.info(f"Loading FastEmbed reranker: {self._model_name} on device={'cuda' if use_cuda else 'cpu'} ...")
             try:
                 from fastembed.rerank.cross_encoder import TextCrossEncoder
             except ImportError:
@@ -338,9 +325,7 @@ class FastEmbedReranker(Reranker):
             _gc.collect()
             logger.info(f"FastEmbed reranker loaded (device={'cuda' if use_cuda else 'cpu'}).")
 
-    def rerank(
-        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
-    ) -> list[dict[str, Any]]:
+    def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
         self._load()
 
         if not documents:
@@ -424,12 +409,8 @@ class OnnxReranker(Reranker):
             if os.path.isdir(hub_snap_root):
                 snap_root = hub_snap_root
             else:
-                raise FileNotFoundError(
-                    f"Reranker cache not found: {snap_root}. Set rerank.cache_dir in config.json."
-                )
-        snaps = sorted(
-            d for d in os.listdir(snap_root) if os.path.isdir(os.path.join(snap_root, d))
-        )
+                raise FileNotFoundError(f"Reranker cache not found: {snap_root}. Set rerank.cache_dir in config.json.")
+        snaps = sorted(d for d in os.listdir(snap_root) if os.path.isdir(os.path.join(snap_root, d)))
         if not snaps:
             raise FileNotFoundError(f"No snapshots under {snap_root}")
         snap_dir = os.path.join(snap_root, snaps[-1])
@@ -466,8 +447,7 @@ class OnnxReranker(Reranker):
                 break
         if onnx_file is None:
             raise FileNotFoundError(
-                f"No ONNX variant found in {onnx_dir} "
-                f"(looked for model.onnx / model_fp16.onnx / model_int8.onnx)."
+                f"No ONNX variant found in {onnx_dir} (looked for model.onnx / model_fp16.onnx / model_int8.onnx)."
             )
 
         tok_file = os.path.join(snap_dir, "tokenizer.json")
@@ -576,9 +556,7 @@ class OnnxReranker(Reranker):
 
         _gc.collect()
 
-    def rerank(
-        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
-    ) -> list[dict[str, Any]]:
+    def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
         import numpy as np
 
         self._load()
@@ -641,9 +619,7 @@ class OnnxReranker(Reranker):
 class NoReranker(Reranker):
     """Pass-through: no reranking, return as-is."""
 
-    def rerank(
-        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
-    ) -> list[dict[str, Any]]:
+    def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
         return documents[:top_k]
 
     @property

@@ -4,6 +4,7 @@ Migrate memories from claude-mem into akari-mem-mcp.
 Reads all observations from ~/.claude-mem/claude-mem.db
 and imports them into the new store with proper deduplication.
 """
+
 import logging
 import os
 import sqlite3
@@ -24,8 +25,7 @@ def migrate_from_claude_mem(store, db_path: str = CLAUDE_MEM_DB):
     db = sqlite3.connect(db_path)
     db.row_factory = sqlite3.Row
     rows = db.execute(
-        "SELECT id, memory_session_id, project, type, title, text, created_at "
-        "FROM observations ORDER BY id"
+        "SELECT id, memory_session_id, project, type, title, text, created_at FROM observations ORDER BY id"
     ).fetchall()
     db.close()
 
@@ -70,6 +70,7 @@ def migrate_from_claude_mem(store, db_path: str = CLAUDE_MEM_DB):
 
 if __name__ == "__main__":
     import sys
+
     sys.path.insert(0, os.environ.get("AKARI_MEM_LIBS", r"F:\python-libs"))
     _src_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _src_root not in sys.path:

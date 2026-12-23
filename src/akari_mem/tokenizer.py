@@ -8,6 +8,7 @@ Strategy: Application-level pre-tokenization.
 
 This gives best-in-class Chinese segmentation without C extensions.
 """
+
 import logging
 import re
 
@@ -24,6 +25,7 @@ def _ensure_jieba():
         return _jieba
     try:
         import jieba
+
         jieba.setLogLevel(logging.WARNING)  # suppress jieba's verbose init logs
         jieba.initialize()  # pre-build dictionary (blocks ~1-2s first time)
         _jieba = jieba
@@ -33,21 +35,20 @@ def _ensure_jieba():
         _jieba = None
         _jieba_initialized = True
         logger.warning(
-            "jieba not installed — FTS5 will use raw text (Chinese search degraded). "
-            "Install with: pip install jieba"
+            "jieba not installed — FTS5 will use raw text (Chinese search degraded). Install with: pip install jieba"
         )
     return _jieba
 
 
 # Regex to detect CJK characters
 _CJK_RANGES = re.compile(
-    r"[\u4e00-\u9fff"       # CJK Unified Ideographs
-    r"\u3400-\u4dbf"        # CJK Extension A
-    r"\u3000-\u303f"        # CJK Symbols and Punctuation
-    r"\uff00-\uffef"        # Fullwidth Forms
-    r"\u3040-\u309f"        # Hiragana
-    r"\u30a0-\u30ff"        # Katakana
-    r"\uac00-\ud7af]"       # Korean Hangul
+    r"[\u4e00-\u9fff"  # CJK Unified Ideographs
+    r"\u3400-\u4dbf"  # CJK Extension A
+    r"\u3000-\u303f"  # CJK Symbols and Punctuation
+    r"\uff00-\uffef"  # Fullwidth Forms
+    r"\u3040-\u309f"  # Hiragana
+    r"\u30a0-\u30ff"  # Katakana
+    r"\uac00-\ud7af]"  # Korean Hangul
 )
 
 

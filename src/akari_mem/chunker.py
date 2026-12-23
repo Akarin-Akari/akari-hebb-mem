@@ -12,6 +12,7 @@ Strategy:
 
 Zero external dependencies — pure Python.
 """
+
 import logging
 import re
 
@@ -19,7 +20,7 @@ logger = logging.getLogger("akari-mem.chunker")
 
 # Sentence boundary pattern: period/question/exclamation + space,
 # or Chinese sentence-ending punctuation
-_SENTENCE_RE = re.compile(r'(?<=[.!?。！？；\n])\s*')
+_SENTENCE_RE = re.compile(r"(?<=[.!?。！？；\n])\s*")
 
 
 def chunk_text(

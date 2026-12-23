@@ -101,9 +101,7 @@ def _business_summary(connection: sqlite3.Connection, deadline: float) -> dict[s
     version = int(connection.execute("PRAGMA user_version").fetchone()[0])
     all_tables = {
         row[0]
-        for row in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-        )
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
     }
     digest = hashlib.sha256(b"akari-snapshot-content-v1\n")
     digest.update(_json_bytes({"schema_version": version}))
@@ -174,9 +172,7 @@ def _check_manifest_against_verification(manifest: dict[str, Any], verification:
     required = (*_VERIFICATION_FIELDS, "created_at", "reason")
     if not all(key in manifest for key in required):
         raise SnapshotError("BACKUP_FAILED", "Snapshot manifest is incomplete.")
-    if "sha256" in manifest and not hmac.compare_digest(
-        str(manifest["sha256"]), str(verification["file_sha256"])
-    ):
+    if "sha256" in manifest and not hmac.compare_digest(str(manifest["sha256"]), str(verification["file_sha256"])):
         raise SnapshotError("BACKUP_FAILED", "Snapshot sha256 does not match its manifest.")
     if any(_json_bytes(manifest[key]) != _json_bytes(verification[key]) for key in _VERIFICATION_FIELDS):
         raise SnapshotError("BACKUP_FAILED", "Snapshot does not match its manifest.")
@@ -314,9 +310,10 @@ def create_snapshot(
         fd, temporary = _partial(target, owned)
         target_dev, target_ino = owned[-1][1], owned[-1][2]
         os.close(fd)
-        with closing(_readonly(source, dl)) as reader, closing(
-            sqlite3.connect(temporary, isolation_level=None, timeout=0.025)
-        ) as writer:
+        with (
+            closing(_readonly(source, dl)) as reader,
+            closing(sqlite3.connect(temporary, isolation_level=None, timeout=0.025)) as writer,
+        ):
             writer.set_progress_handler(lambda: int(time.monotonic() >= dl), 1000)
             reader.backup(
                 writer,

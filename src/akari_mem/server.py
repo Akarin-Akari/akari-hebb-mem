@@ -393,8 +393,7 @@ async def get_stats() -> str:
             f"  Embedding: {s.get('embedding', 'default')}",
             f"  Rerank: {s.get('rerank', 'none')}",
             f"  Latest: {s.get('latest', 'none')}",
-            f"  Warmup: {s.get('warmup', '?')}"
-            + (f" (error: {s['warmup_error']})" if s.get("warmup_error") else ""),
+            f"  Warmup: {s.get('warmup', '?')}" + (f" (error: {s['warmup_error']})" if s.get("warmup_error") else ""),
             f"  Index queue: {s.get('index_queue_size', 0)} pending",
             f"  Daemon pid: {s.get('pid', '?')}, uptime: {s.get('uptime_seconds', 0)}s",
         ]
@@ -496,9 +495,7 @@ def main(argv: list[str] | None = None) -> None:
         if _ensure_daemon():
             logger.info(f"Daemon ready at {_client.base_url}")
         else:
-            logger.warning(
-                f"Daemon unreachable at {_client.base_url}. Tools will retry on first call."
-            )
+            logger.warning(f"Daemon unreachable at {_client.base_url}. Tools will retry on first call.")
     except Exception as e:
         logger.warning(f"Daemon ensure failed at startup: {e}. Will retry per-tool.")
 
