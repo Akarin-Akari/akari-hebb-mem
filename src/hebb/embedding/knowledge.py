@@ -15,6 +15,30 @@ from hebb.embedding.base import EmbeddingProvider
 logger = logging.getLogger(__name__)
 
 
+def _l2_normalize(vector: list[float]) -> list[float]:
+    """Return ``vector`` scaled to unit L2 norm.
+
+    The vector-store cosine conversion (``cosine = 1 - d²/2``) only holds for
+    unit vectors, so every provider must return normalized embeddings. A
+    zero (or empty) vector is returned unchanged to avoid division by zero.
+
+    Args:
+        vector: Validated finite float vector to normalize.
+
+    Returns:
+        Unit-norm embedding, or the input unchanged if its norm is zero.
+
+    Raises:
+        ValueError: If the Euclidean norm overflows to a non-finite float.
+    """
+    norm = math.hypot(*vector)
+    if norm == 0.0:
+        return vector
+    if not math.isfinite(norm):
+        raise ValueError("Vector L2 norm is non-finite")
+    return [v / norm for v in vector]
+
+
 class KnowledgeEmbedder(EmbeddingProvider):
     """Embedding provider that delegates vectorization to the akari_mem ``/embed`` API.
 
@@ -58,26 +82,29 @@ class KnowledgeEmbedder(EmbeddingProvider):
 
         Lazily creates a fresh client on first use or whenever the running event
         loop changes (e.g. across sequential ``asyncio.run()`` calls in tests or CLI).
+        Uses ``trust_env=False`` so ambient ``HTTP_PROXY``/``ALL_PROXY`` variables
+        never intercept loopback calls to the local ``akari_mem`` sidecar.
         """
         loop = asyncio.get_running_loop()
         if self._client is None or self._client.is_closed or self._client_loop is not loop:
-            self._client = httpx.AsyncClient()
+            self._client = httpx.AsyncClient(trust_env=False)
             self._client_loop = loop
         return self._client
 
     def _validate_vectors(self, payload: Any, expected_count: int) -> list[list[float]]:
-        """Validate ``/embed`` JSON payload shape, count, and vector dimensions.
+        """Validate ``/embed`` JSON payload shape, count, dimensions, and L2-normalize.
 
         Args:
             payload: Parsed JSON body returned by ``POST /embed``.
             expected_count: Expected number of embedding vectors.
 
         Returns:
-            Validated list of float vectors.
+            Validated list of unit-L2-normalized float vectors (zero vectors preserved).
 
         Raises:
-            ValueError: If the payload is not a list of numeric vectors matching
-                ``expected_count`` and :attr:`dimension`.
+            ValueError: If the payload is not a list of finite numeric vectors matching
+                ``expected_count`` and :attr:`dimension`, or if vector normalization
+                overflows.
         """
         if not isinstance(payload, list):
             raise ValueError(f"Invalid /embed response: expected list of vectors, got {type(payload).__name__}")
@@ -104,7 +131,7 @@ class KnowledgeEmbedder(EmbeddingProvider):
                 if not math.isfinite(fval):
                     raise ValueError(f"Non-finite float value in vector at index {idx}")
                 floats.append(fval)
-            vectors.append(floats)
+            vectors.append(_l2_normalize(floats))
         return vectors
 
     async def _post_embed(self, texts: list[str], *, timeout: float) -> list[list[float]]:
