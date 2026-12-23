@@ -22,7 +22,7 @@ DEFAULT_RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 
 
 def get_kb_home() -> Path:
-    """Resolve the akari-mem knowledge-base home directory.
+    """Resolve the akari-mem knowledge-base home directory as an absolute path.
 
     If ``AKARI_MEM_HOME`` is set, use it directly.
     Otherwise use ``<AHM_HOME>/knowledge`` where ``AHM_HOME`` defaults to
@@ -30,9 +30,9 @@ def get_kb_home() -> Path:
     """
     akari_home = os.environ.get("AKARI_MEM_HOME", "").strip()
     if akari_home:
-        return Path(akari_home).expanduser()
+        return Path(os.path.abspath(os.path.expanduser(akari_home)))
     ahm_home = os.environ.get("AHM_HOME", "").strip()
-    base = Path(ahm_home).expanduser() if ahm_home else Path.home() / ".akari-hebb-mem"
+    base = Path(os.path.abspath(os.path.expanduser(ahm_home))) if ahm_home else Path.home() / ".akari-hebb-mem"
     return base / "knowledge"
 
 
@@ -89,18 +89,20 @@ def resolve_config(user_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     cfg: dict[str, Any] = copy.deepcopy(user_cfg) if user_cfg is not None else _load_user_config_file()
 
     # Data directory: env override > user config > <kb_home>/data
+    # Relative AKARI_MEM_DATA_DIR resolves from CWD; relative config.json data_dir anchors under kb_home.
     env_data_dir = os.environ.get("AKARI_MEM_DATA_DIR", "").strip()
     if env_data_dir:
-        data_dir = env_data_dir
+        data_dir = os.path.abspath(os.path.expanduser(env_data_dir))
     else:
         raw_data_dir = str(cfg.get("data_dir", "") or "").strip()
         if raw_data_dir:
-            data_dir = raw_data_dir
+            expanded_data_dir = os.path.expanduser(raw_data_dir)
+            if os.path.isabs(expanded_data_dir):
+                data_dir = os.path.abspath(expanded_data_dir)
+            else:
+                data_dir = os.path.abspath(str(kb_home / expanded_data_dir))
         else:
             data_dir = str(kb_home / "data")
-    data_dir = os.path.expanduser(data_dir)
-    if not os.path.isabs(data_dir):
-        data_dir = str(kb_home / data_dir)
     cfg["data_dir"] = data_dir
 
     # Daemon settings: ENV override (AKARI_MEM_PORT) > user config > default port 37801

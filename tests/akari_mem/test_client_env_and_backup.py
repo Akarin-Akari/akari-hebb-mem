@@ -140,6 +140,43 @@ def test_env_loader_port_env_overrides_config_and_expands_tilde(
     assert "~" not in resolved_user["data_dir"]
 
 
+def test_env_loader_normalizes_relative_homes_and_data_dirs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from akari_mem.env_loader import get_kb_home, resolve_config
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("AKARI_MEM_HOME", raising=False)
+    monkeypatch.delenv("AHM_HOME", raising=False)
+    monkeypatch.delenv("AKARI_MEM_DATA_DIR", raising=False)
+
+    # 1) Relative AKARI_MEM_HOME resolves to absolute path and never doubles data_dir
+    monkeypatch.setenv("AKARI_MEM_HOME", "relative_kb")
+    expected_kb = Path(os.path.abspath("relative_kb"))
+    assert get_kb_home() == expected_kb
+    assert get_kb_home().is_absolute()
+    cfg_rel_kb = resolve_config({})
+    assert cfg_rel_kb["data_dir"] == str(expected_kb / "data")
+
+    # 2) Relative config.json data_dir anchors under kb_home
+    cfg_rel_user = resolve_config({"data_dir": "custom_sub/data"})
+    assert cfg_rel_user["data_dir"] == str(expected_kb / "custom_sub" / "data")
+
+    # 3) Relative AKARI_MEM_DATA_DIR resolves from CWD, NOT under kb_home
+    monkeypatch.setenv("AKARI_MEM_DATA_DIR", "cwd_data/store")
+    cfg_rel_env = resolve_config({"data_dir": "ignored_sub"})
+    assert cfg_rel_env["data_dir"] == os.path.abspath("cwd_data/store")
+    assert cfg_rel_env["data_dir"] != str(expected_kb / "cwd_data" / "store")
+
+    # 4) Relative AHM_HOME resolves to absolute <cwd>/<AHM_HOME>/knowledge without doubling
+    monkeypatch.delenv("AKARI_MEM_HOME", raising=False)
+    monkeypatch.delenv("AKARI_MEM_DATA_DIR", raising=False)
+    monkeypatch.setenv("AHM_HOME", "relative_ahm")
+    expected_ahm_kb = Path(os.path.abspath("relative_ahm")) / "knowledge"
+    assert get_kb_home() == expected_ahm_kb
+    assert get_kb_home().is_absolute()
+    cfg_rel_ahm = resolve_config({})
+    assert cfg_rel_ahm["data_dir"] == str(expected_ahm_kb / "data")
+
+
 def test_env_loader_init_from_example_writes_to_stderr_not_stdout(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -757,6 +794,25 @@ def test_embeddings_onnx_non_1024d_dimension_and_no_personal_paths(
         model_name="Xenova/bge-small-zh-v1.5",
     )
     assert provider.dimension == 512
+
+    # Fallback outputs[0] with symbolic, dynamic (None), empty, or non-positive last dim must not crash
+    for dynamic_shape in (
+        ["batch", "seq", "hidden_size"],
+        ["batch", None],
+        [],
+        ["batch", -1],
+    ):
+
+        class _DynamicSession(_FakeSession):
+            def get_outputs(self, _shape: list[Any] = dynamic_shape) -> list[_FakeOutput]:
+                return [_FakeOutput("last_hidden_state", _shape)]
+
+        monkeypatch.setattr(_FakeOrt, "InferenceSession", staticmethod(lambda *a, _s=_DynamicSession, **kw: _s()))
+        dyn_provider = embeddings.OnnxEmbeddingProvider(
+            model_path=str(model_dir),
+            model_name="custom/dynamic-onnx",
+        )
+        assert dyn_provider.dimension == 1024
 
 
 def test_rerank_onnx_fallback_cache_dir_consistency_and_no_personal_paths(
