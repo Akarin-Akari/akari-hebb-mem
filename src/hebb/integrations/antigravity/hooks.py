@@ -8,7 +8,6 @@ import logging
 import re
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +16,6 @@ import httpx
 from hebb.constants import ENGINEERING_PARTITIONS
 from hebb.ingest.noise import strip_noise
 from hebb.integrations._project import detect_project_name
-from hebb.integrations.antigravity.akari_mem import search_akari_mem
 from hebb.integrations.antigravity.observer import is_domain_compatible, judge_memories, rewrite_query
 from hebb.integrations.antigravity.transcript import (
     extract_last_turn,
@@ -25,11 +23,16 @@ from hebb.integrations.antigravity.transcript import (
     extract_user_prompt,
 )
 from hebb.integrations.claude_code._client import read_hook_input
-from hebb.integrations.claude_code.recall import _is_current_session, _is_recall_worthy
+from hebb.integrations.claude_code.recall import (
+    _is_current_session,
+    _is_recall_worthy,
+    _load_federated_settings,
+)
 from hebb.integrations.claude_code.stop import _already_written
 from hebb.integrations.claude_code.transcript import format_turn_memory
 from hebb.integrations.engineering import scope, submission
 from hebb.retrieval.domains import recall_budget
+from hebb.retrieval.federated import federated_recall, merge_federated_candidates
 from hebb.utils.audit_log import summarize_hits, write_audit_event
 from hebb.utils.service import resolve_base_url
 
@@ -42,7 +45,6 @@ _STARTUP_PARTITIONS = ["mem_preference", "mem_procedural"]
 _STATE_FILE = Path("/tmp/hebb-agy-recall-state.json")
 _MAX_STATE_ENTRIES = 100
 _MAX_QUERY_LEN = 300
-_MIN_PROMPT_LEN = 4
 _MAX_INJECT_ITEMS = 2
 _MAX_ITEM_CHARS = 2500
 _HEAD_PREVIEW_CHARS = 450
@@ -119,7 +121,7 @@ def _format_memory_injection(
     lines: list[str] = []
     for r in results:
         score = float(r.get("score", 0) or 0)
-        raw_rel = float(r.get("relevance_score", 0) or 0)
+        raw_rel = float(r.get("relevance_score", 0) or 0) if "relevance_score" in r else score
         if score < min_score or raw_rel < min_raw:
             continue
         mem = r.get("memory") or {}
@@ -223,10 +225,11 @@ def _fetch_scoped(
     current_session_id: str,
     partition_ids: list[str],
     top_k: int = 8,
+    cwd: str | None = None,
 ) -> list[dict[str, Any]]:
     """Query only curated long-term partitions so raw inbox chatter never pollutes prompt injection."""
     _, cross_results = _fetch_scoped_pair(
-        client, query, current_session_id, partition_ids=partition_ids, top_k=top_k
+        client, query, current_session_id, partition_ids=partition_ids, top_k=top_k, cwd=cwd
     )
     return cross_results
 
@@ -240,17 +243,28 @@ def _run_recall(
     partition_ids: list[str] = _LONG_TERM_PARTITIONS,
     min_score: float = _MIN_INJECT_SCORE,
     min_raw: float = _MIN_INJECT_RAW,
+    cwd: str | None = None,
 ) -> dict[str, Any]:
-    client = _fast_client(timeout=timeout)
-    if client is None:
-        write_audit_event(
-            "agy_hook",
-            {"hook": hook_name, "conversation_id": conversation_id, "query": query[:120], "decision": "skipped_service_down"},
-        )
-        return {}
+    def _hebb_fetcher() -> list[dict[str, Any]]:
+        client = _fast_client(timeout=timeout)
+        if client is None:
+            return []
+        try:
+            return _fetch_scoped(client, query, conversation_id, partition_ids=partition_ids, cwd=cwd)
+        finally:
+            client.close()
+
+    kb_enabled, settings = _load_federated_settings()
     try:
-        results = _fetch_scoped(client, query, conversation_id, partition_ids=partition_ids)
-        injection = _format_memory_injection(results, min_score=min_score, min_raw=min_raw) if results else {}
+        hebb_hits, kb_hits = federated_recall(
+            query,
+            hebb_fetcher=_hebb_fetcher,
+            settings=settings,
+            cwd=cwd,
+            limit=3 if kb_enabled else 0,
+        )
+        merged = merge_federated_candidates(hebb_hits, kb_hits, max_total=4, per_source_quota=2)
+        injection = _format_memory_injection(merged, query=query, min_score=min_score, min_raw=min_raw) if merged else {}
         decision = "injected" if injection else "skipped_low_score"
         write_audit_event(
             "agy_hook",
@@ -261,7 +275,7 @@ def _run_recall(
                 "partitions": partition_ids,
                 "thresholds": {"min_score": min_score, "min_raw": min_raw},
                 "decision": decision,
-                "candidates": summarize_hits(results, limit=5),
+                "candidates": summarize_hits(merged, limit=5),
             },
         )
         return injection
@@ -272,15 +286,14 @@ def _run_recall(
             {"hook": hook_name, "conversation_id": conversation_id, "query": query[:120], "decision": "error", "error": str(exc)},
         )
         return {}
-    finally:
-        client.close()
 
 
 def handle_session_start() -> None:
     """SessionStart: inject high-signal user preferences or workflows once at startup."""
     hook_input = read_hook_input()
     conversation_id = str(hook_input.get("conversationId") or "")
-    project = detect_project_name(_resolve_cwd(hook_input))
+    cwd = _resolve_cwd(hook_input)
+    project = detect_project_name(cwd)
     query = f"{project} 用户偏好 开发规范 工作流" if project else "用户偏好 开发规范 工作流"
     _emit_json(
         _run_recall(
@@ -291,6 +304,7 @@ def handle_session_start() -> None:
             partition_ids=_STARTUP_PARTITIONS,
             min_score=0.50,
             min_raw=0.08,
+            cwd=cwd,
         )
     )
 
@@ -321,61 +335,13 @@ def _is_current_session_dominant(
     return cross_top_score < raw_top_score - 0.15 or (raw_top_rel >= 0.12 and cross_top_rel < 0.05)
 
 
-def _content_fingerprint(item: dict[str, Any]) -> str:
-    content = str((item.get("memory") or {}).get("content") or "")
-    return re.sub(r"\s+", "", content)[:80].lower()
-
-
-def _merge_federated_candidates(
-    hebb_pool: list[dict[str, Any]],
-    akari_pool: list[dict[str, Any]],
-    *,
-    max_total: int = 4,
-    per_source_quota: int = 2,
-) -> list[dict[str, Any]]:
-    """Interleave ``hebb`` and ``akari-mem`` hits with deduplication and fair quota."""
-    merged: list[dict[str, Any]] = []
-    seen_fp: set[str] = set()
-
-    def _try_add(item: dict[str, Any]) -> bool:
-        fp = _content_fingerprint(item)
-        if fp and fp in seen_fp:
-            return False
-        if fp:
-            seen_fp.add(fp)
-        merged.append(item)
-        return True
-
-    h_idx = 0
-    a_idx = 0
-    for _ in range(per_source_quota):
-        while h_idx < len(hebb_pool):
-            added = _try_add(hebb_pool[h_idx])
-            h_idx += 1
-            if added:
-                break
-        while a_idx < len(akari_pool):
-            added = _try_add(akari_pool[a_idx])
-            a_idx += 1
-            if added:
-                break
-
-    for item in [*hebb_pool[h_idx:], *akari_pool[a_idx:]]:
-        if len(merged) >= max_total:
-            break
-        _try_add(item)
-
-    return merged[:max_total]
+# Backwards-compatible module alias pointing to the unified federated merger.
+_merge_federated_candidates = merge_federated_candidates
 
 
 def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: str | None = None) -> dict[str, Any]:
     """Two-stage observer recall: domain rewrite -> federated search & domain gate -> judge filter."""
     raw_preview = prompt[:120]
-    client = _fast_client(timeout=11.0)
-    if client is None:
-        _log_pre(conversation_id, "skipped_service_down", query=raw_preview)
-        return {}
-
     try:
         rw = rewrite_query(context, prompt, timeout=_LLM_STEP_TIMEOUT)
         if rw.status != "ok":
@@ -392,23 +358,31 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
             return {}
 
         search_query = rw.query[:_MAX_QUERY_LEN]
-        with ThreadPoolExecutor(max_workers=2) as pool_exec:
-            hebb_fut = pool_exec.submit(
-                _fetch_scoped_pair, client, search_query, conversation_id, _RECALL_PARTITIONS, 8,
-                cwd if recall_budget(prompt)[2] else None,
-            )
-            akari_fut = pool_exec.submit(
-                search_akari_mem,
-                search_query,
-                limit=3,
-                http_timeout=2.0,
-                hebb_url=str(client.base_url),
-            )
-            raw_results, results = hebb_fut.result()
+        raw_holder: list[list[dict[str, Any]]] = []
+        hebb_cwd = cwd if recall_budget(prompt)[2] else None
+
+        def _hebb_fetcher() -> list[dict[str, Any]]:
+            client = _fast_client(timeout=11.0)
+            if client is None:
+                return []
             try:
-                akari_results = akari_fut.result()
-            except Exception:
-                akari_results = []
+                raw_hits, cross_hits = _fetch_scoped_pair(
+                    client, search_query, conversation_id, _RECALL_PARTITIONS, 8, hebb_cwd
+                )
+                raw_holder.append(raw_hits)
+                return cross_hits
+            finally:
+                client.close()
+
+        kb_enabled, settings = _load_federated_settings()
+        results, akari_results = federated_recall(
+            search_query,
+            hebb_fetcher=_hebb_fetcher,
+            settings=settings,
+            cwd=cwd,
+            limit=3 if kb_enabled else 0,
+        )
+        raw_results = raw_holder[0] if raw_holder else []
 
         if _is_current_session_dominant(raw_results, results, conversation_id) and not akari_results:
             _log_pre(
@@ -447,7 +421,7 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
         hebb_domain_pool = [r for r in floor_pool if is_domain_compatible(rw.domain, r.get("memory") or {})]
         akari_domain_pool = [r for r in akari_results if is_domain_compatible(rw.domain, r.get("memory") or {})]
         domain_dropped = (len(floor_pool) - len(hebb_domain_pool)) + (len(akari_results) - len(akari_domain_pool))
-        pool = _merge_federated_candidates(hebb_domain_pool, akari_domain_pool, max_total=4)
+        pool = merge_federated_candidates(hebb_domain_pool, akari_domain_pool, max_total=4, per_source_quota=2)
         if not pool:
             _log_pre(
                 conversation_id,
@@ -513,8 +487,6 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
         logger.debug("Antigravity observed recall failed", exc_info=True)
         _log_pre(conversation_id, "error", query=raw_preview, error=str(exc))
         return {}
-    finally:
-        client.close()
 
 
 def handle_pre_invocation() -> None:
@@ -523,7 +495,7 @@ def handle_pre_invocation() -> None:
     conversation_id = str(hook_input.get("conversationId") or "")
     raw_input = str(hook_input.get("lastUserInput") or "")
     prompt = strip_noise(extract_user_prompt(raw_input))
-    if len(prompt) < _MIN_PROMPT_LEN or not _is_recall_worthy(prompt):
+    if not _is_recall_worthy(prompt):
         _log_pre(conversation_id, "skipped_short", query=prompt[:120])
         _emit_json({})
         return

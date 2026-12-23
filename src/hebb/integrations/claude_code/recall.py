@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 import sys
 from typing import Any
 
 import httpx
 
+from hebb.config.settings import Settings
+from hebb.config.workspace import resolve_workspace
 from hebb.ingest.noise import is_greeting_only, strip_noise
 from hebb.integrations.claude_code._client import (
     get_client,
@@ -16,12 +20,15 @@ from hebb.integrations.claude_code._client import (
     resolve_session_id,
 )
 from hebb.integrations.engineering import scope
+from hebb.retrieval.federated import federated_recall, merge_federated_candidates
 from hebb.utils.audit_log import summarize_hits, write_audit_event
 
 logger = logging.getLogger(__name__)
 
 _TOP_K_FETCH = 20
 _TOP_K_RETURN = 10
+_KB_TOP_K = 5
+_PER_SOURCE_QUOTA = 2
 # Cap on the adaptive over-fetch: if a long active session drowns out the
 # initial fetch, re-issue the search with a larger ``top_k`` until enough
 # cross-session results survive the filter or this ceiling is reached. Bounded
@@ -140,6 +147,45 @@ def _skip_current_session_dominant(
     return (raw_top - cross_top) >= _DOMINANT_SCORE_GAP
 
 
+def _load_federated_settings() -> tuple[bool, Settings]:
+    """Resolve sidecar enablement and ``Settings`` for hook-time federated recall."""
+    enabled = os.environ.get("HEBB_AKARI_MEM_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
+    try:
+        workspace = resolve_workspace()
+    except OSError:
+        workspace = None
+
+    settings = Settings(home_dir=workspace)
+    if workspace is not None:
+        cfg_path = workspace / "hebb.json"
+        if cfg_path.is_file():
+            try:
+                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    if "akari_mem_enabled" in raw:
+                        enabled = bool(raw["akari_mem_enabled"])
+                    values = {k: v for k, v in raw.items() if k in Settings.model_fields and k != "home_dir"}
+                    if "engineering_mode" not in values and (
+                        "engineering_project" in values or "engineering_allowlist" in values
+                    ):
+                        values["engineering_mode"] = "allowlist"
+                    settings = Settings(home_dir=workspace, **values)
+            except (OSError, ValueError):
+                settings = Settings(home_dir=workspace)
+
+    updates: dict[str, Any] = {}
+    env_url = os.environ.get("AKARI_MEM_URL", "").strip()
+    if env_url:
+        updates["akari_mem_url"] = env_url
+    env_db = os.environ.get("AKARI_MEM_DB_PATH", "").strip()
+    if env_db:
+        updates["akari_mem_db_path"] = env_db
+    if updates:
+        settings = settings.model_copy(update=updates)
+
+    return enabled, settings
+
+
 def _recall_and_print(
     query: str,
     current_session_id: str,
@@ -148,50 +194,73 @@ def _recall_and_print(
     cwd: str | None = None,
     event_name: str = "pre_invocation",
 ) -> None:
-    """Shared search → filter → emit pipeline for both hooks.
+    """Shared federated search → filter → emit pipeline for both hooks.
 
     A hook must never disturb the host: every step — connecting, searching,
-    and shaping the results into output — is guarded so a service outage or a
-    response-shape drift degrades to a silent no-op rather than a traceback
-    surfacing into Claude Code.
+    merging, and shaping the results into output — is guarded so a service
+    outage or a response-shape drift degrades cleanly instead of raising a
+    traceback into Claude Code / Codex. When Hebb is unreachable, knowledge
+    sidecar hits still survive and render.
 
     Args:
         query: Search query string.
         current_session_id: Session id whose own memories are excluded from
             recall; ``""`` disables that filter.
-        timeout: Per-request HTTP timeout in seconds.
+        timeout: Per-request HTTP timeout in seconds for the Hebb client.
+        cwd: Optional working directory for repository scoping and denylist
+            resolution.
         event_name: Audit event label (``session_start`` or ``pre_invocation``).
     """
-    try:
+    raw_holder: list[list[dict[str, Any]]] = []
+
+    def _hebb_fetcher() -> list[dict[str, Any]]:
         client = get_client(timeout=timeout)
-    except Exception:
-        logger.debug("Could not connect to hebb service", exc_info=True)
-        return
+        try:
+            raw_hits, cross_hits = _fetch_raw_and_cross(client, query, current_session_id, cwd)
+            raw_holder.append(raw_hits)
+            return cross_hits
+        finally:
+            client.close()
 
+    kb_enabled, settings = _load_federated_settings()
     try:
-        raw, results = _fetch_raw_and_cross(client, query, current_session_id, cwd)
-    except Exception:
-        logger.debug("Memory recall failed", exc_info=True)
-        return
-    finally:
-        client.close()
-
-    if _skip_current_session_dominant(raw, results, current_session_id):
-        write_audit_event(
-            "skipped_current_session_dominant",
-            {
-                "outcome": "session_dominant",
-                "hook": event_name,
-                "session_id": current_session_id,
-                "query": query[:200],
-                "raw_count": len(raw),
-                "cross_count": len(results),
-                "raw_top_score": _top_score(raw),
-                "cross_top_score": _top_score(results),
-                "raw_top": summarize_hits(raw, limit=3),
-            },
+        hebb_hits, kb_hits = federated_recall(
+            query,
+            hebb_fetcher=_hebb_fetcher,
+            settings=settings,
+            cwd=cwd,
+            limit=_KB_TOP_K if kb_enabled else 0,
         )
+    except Exception:
+        logger.debug("Federated memory recall failed", exc_info=True)
         return
+
+    raw = raw_holder[0] if raw_holder else []
+    if _skip_current_session_dominant(raw, hebb_hits, current_session_id):
+        if not kb_hits:
+            write_audit_event(
+                "skipped_current_session_dominant",
+                {
+                    "outcome": "session_dominant",
+                    "hook": event_name,
+                    "session_id": current_session_id,
+                    "query": query[:200],
+                    "raw_count": len(raw),
+                    "cross_count": len(hebb_hits),
+                    "raw_top_score": _top_score(raw),
+                    "cross_top_score": _top_score(hebb_hits),
+                    "raw_top": summarize_hits(raw, limit=3),
+                },
+            )
+            return
+        hebb_hits = []
+
+    results = merge_federated_candidates(
+        hebb_hits,
+        kb_hits,
+        max_total=_TOP_K_RETURN,
+        per_source_quota=_PER_SOURCE_QUOTA,
+    )
 
     if not results:
         write_audit_event(
