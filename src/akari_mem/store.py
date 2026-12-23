@@ -88,11 +88,7 @@ class MemoryStore:
         _trace("Step 3c: probing provider.dimension (may trigger model _load)")
         _dim = self._provider.dimension
         _trace(f"Step 3c: dimension={_dim} done")
-        logger.info(
-            f"MemoryStore ready: {self.db_path} | "
-            f"embedding={self._provider.model_name} ({_dim}d)"
-            f"{rerank_info}"
-        )
+        logger.info(f"MemoryStore ready: {self.db_path} | embedding={self._provider.model_name} ({_dim}d){rerank_info}")
 
     # ── SQLite ──────────────────────────────────────────────
 
@@ -203,9 +199,10 @@ class MemoryStore:
                 f"Deleting old collection (dimension may have changed)."
             )
             with closing(self._db()) as db, db:
+                # WHERE true disambiguates SQLite UPSERT ON CONFLICT from JOIN ON syntax
                 db.execute(
                     "INSERT INTO pending(id, revision) "
-                    "SELECT id, 1 FROM memories "
+                    "SELECT id, 1 FROM memories WHERE true "
                     "ON CONFLICT(id) DO UPDATE SET revision = pending.revision + 1"
                 )
             try:
@@ -295,27 +292,26 @@ class MemoryStore:
                     for item in items:
                         mid = int(item["id"])
                         rev = item["revision"]
-                        row = db.execute(
-                            "SELECT * FROM memories WHERE id = ?", (mid,)
-                        ).fetchone()
+                        row = db.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
 
                         try:
                             self._collection.delete(where={"sqlite_id": mid})
                         except Exception:
-                            try:
-                                self._collection.delete(ids=[f"mem_{mid}"])
-                            except Exception:
-                                pass
+                            # Fallback for legacy single-chunk documents without sqlite_id metadata.
+                            # Do not swallow fallback errors: propagate so pending rows/tombstones
+                            # stay unacknowledged and are retried on the next flush.
+                            logger.warning(
+                                "ChromaDB delete by sqlite_id=%s failed; falling back to id delete",
+                                mid,
+                                exc_info=True,
+                            )
+                            self._collection.delete(ids=[f"mem_{mid}"])
 
                         if row:
                             document = f"{row['title']}\n{row['text']}"
                             chunks = chunk_text(document) or [document]
                             prefix = f"mem_{mid}"
-                            ids = (
-                                [prefix]
-                                if len(chunks) == 1
-                                else [f"{prefix}_chunk_{i}" for i in range(len(chunks))]
-                            )
+                            ids = [prefix] if len(chunks) == 1 else [f"{prefix}_chunk_{i}" for i in range(len(chunks))]
                             base_meta = {
                                 "sqlite_id": mid,
                                 "title": row["title"][:200],
@@ -326,9 +322,7 @@ class MemoryStore:
                             }
                             batch_ids.extend(ids)
                             batch_docs.extend(chunks)
-                            batch_metas.extend(
-                                {**base_meta, "chunk_index": i} for i in range(len(chunks))
-                            )
+                            batch_metas.extend({**base_meta, "chunk_index": i} for i in range(len(chunks)))
 
                         ack_pairs.append((mid, rev))
 
@@ -551,8 +545,7 @@ class MemoryStore:
         tok_title = tokenize_for_fts(title)
         tok_text = tokenize_for_fts(text)
         db.execute(
-            "INSERT INTO memories_fts(memories_fts, rowid, title, text, tags) "
-            "VALUES ('delete', ?, ?, ?, ?)",
+            "INSERT INTO memories_fts(memories_fts, rowid, title, text, tags) VALUES ('delete', ?, ?, ?, ?)",
             (mem_id, tok_title, tok_text, tags),
         )
 
@@ -673,16 +666,12 @@ class MemoryStore:
 
     def list_recent(self, limit: int = 10) -> list[dict[str, Any]]:
         """List most recent memories."""
-        rows = self._reader().execute(
-            "SELECT * FROM memories ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
+        rows = self._reader().execute("SELECT * FROM memories ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
 
     def get(self, memory_id: int) -> dict[str, Any] | None:
         """Get a single memory by ID."""
-        row = self._reader().execute(
-            "SELECT * FROM memories WHERE id=?", (memory_id,)
-        ).fetchone()
+        row = self._reader().execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
         return dict(row) if row else None
 
     def delete(self, memory_id: int) -> bool:
@@ -694,9 +683,7 @@ class MemoryStore:
         try:
             db.execute("BEGIN IMMEDIATE")
             # Read original data first (needed for FTS5 content-sync delete)
-            row = db.execute(
-                "SELECT title, text, tags FROM memories WHERE id=?", (memory_id,)
-            ).fetchone()
+            row = db.execute("SELECT title, text, tags FROM memories WHERE id=?", (memory_id,)).fetchone()
             if not row:
                 db.rollback()
                 return False
@@ -722,12 +709,9 @@ class MemoryStore:
         db = self._reader()
         total = db.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
         projects = db.execute(
-            "SELECT project, COUNT(*) as cnt FROM memories "
-            "GROUP BY project ORDER BY cnt DESC"
+            "SELECT project, COUNT(*) as cnt FROM memories GROUP BY project ORDER BY cnt DESC"
         ).fetchall()
-        latest = db.execute(
-            "SELECT created_at FROM memories ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+        latest = db.execute("SELECT created_at FROM memories ORDER BY id DESC LIMIT 1").fetchone()
 
         return {
             "total_memories": total,
@@ -748,9 +732,7 @@ class MemoryStore:
             db.execute("INSERT INTO memories_fts(memories_fts) VALUES ('delete-all')")
 
             # Re-index all memories with jieba tokenization
-            rows = db.execute(
-                "SELECT id, title, text, tags FROM memories ORDER BY id"
-            ).fetchall()
+            rows = db.execute("SELECT id, title, text, tags FROM memories ORDER BY id").fetchall()
             for r in rows:
                 self._fts_insert(db, r["id"], r["title"], r["text"], r["tags"])
 
@@ -770,6 +752,4 @@ class MemoryStore:
             self._collection.delete(ids=existing)
         flushed = self.flush_index()
         self._set_meta("embedding_model", self._provider.model_name)
-        logger.info(
-            f"Rebuild complete: {flushed} memories re-embedded with {self._provider.model_name}"
-        )
+        logger.info(f"Rebuild complete: {flushed} memories re-embedded with {self._provider.model_name}")

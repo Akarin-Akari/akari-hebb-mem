@@ -85,9 +85,7 @@ if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
     try:
         import ctypes as _ctypes
 
-        _venv_site = os.path.join(
-            os.path.dirname(sys.executable), "..", "Lib", "site-packages"
-        )
+        _venv_site = os.path.join(os.path.dirname(sys.executable), "..", "Lib", "site-packages")
         _torch_lib = os.path.normpath(os.path.join(_venv_site, "torch", "lib"))
         if os.path.isdir(_torch_lib):
             try:
@@ -170,10 +168,7 @@ _BAD_PATH_MARKERS = [
 sys.path[:] = [
     _p
     for _p in sys.path
-    if not any(
-        os.path.normcase(os.path.abspath(_p)).startswith(_bad)
-        for _bad in _BAD_PATH_MARKERS
-    )
+    if not any(os.path.normcase(os.path.abspath(_p)).startswith(_bad) for _bad in _BAD_PATH_MARKERS)
 ]
 os.environ.pop("PYTHONPATH", None)
 os.environ.pop("AKARI_MEM_LIBS", None)
@@ -291,9 +286,7 @@ class IdleUnloadManager:
     def start(self) -> None:
         if self._thread is not None:
             return
-        self._thread = threading.Thread(
-            target=self._loop, daemon=True, name="idle-unload-watchdog"
-        )
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="idle-unload-watchdog")
         self._thread.start()
 
     def stop(self) -> None:
@@ -323,9 +316,7 @@ class IdleUnloadManager:
                         if current_last != last:
                             continue
                         if hasattr(p, "is_loaded") and p.is_loaded():
-                            logger.info(
-                                f"[idle-unload] {name} idle for {idle_for:.0f}s, unloading"
-                            )
+                            logger.info(f"[idle-unload] {name} idle for {idle_for:.0f}s, unloading")
                             p.unload()
             except Exception as e:
                 logger.warning(f"[idle-unload] failed to unload {name}: {e}")
@@ -354,12 +345,12 @@ def _register_unload_targets() -> None:
     if "embedding" in _iu_targets:
         _unload_mgr.register(
             "embedding",
-            lambda: (_store._provider if _store is not None else None),
+            lambda: _store._provider if _store is not None else None,
         )
     if "reranker" in _iu_targets:
         _unload_mgr.register(
             "reranker",
-            lambda: (_store._reranker if _store is not None else None),
+            lambda: _store._reranker if _store is not None else None,
         )
 
 
@@ -393,6 +384,7 @@ def get_store(timeout: float = 60.0) -> MemoryStore:
             return _store
 
     # fallback: 同步构建
+    created = False
     with _store_lock:
         if _store is None:
             from akari_mem.embeddings import create_provider
@@ -401,14 +393,23 @@ def get_store(timeout: float = 60.0) -> MemoryStore:
             p = create_provider(config.get("embedding", {}))
             r = create_reranker(config.get("rerank", {}))
             _store = MemoryStore(data_dir=DATA_DIR, embedding_provider=p, reranker=r)
+            created = True
+    # 若 _init_chroma 检测到 embedding 模型变更并重填了 pending，唤醒后台索引线程
+    if created and _pending_count(_store.db_path) > 0:
+        _index_queue.set()
     return _store
 
 
 def _background_warmup() -> None:
     global _warmup_state, _warmup_error, _store
-    time.sleep(0.5)  # let HTTP server start
     _warmup_state = "loading"
+    time.sleep(0.5)  # let HTTP server start
     try:
+        if _store is not None:
+            _warmup_state = "ready"
+            if _pending_count(_store.db_path) > 0:
+                _index_queue.set()
+            return
         _warmup_log("Warmup started")
         from akari_mem.embeddings import create_provider
         from akari_mem.rerank import create_reranker
@@ -428,20 +429,16 @@ def _background_warmup() -> None:
                 _eager_load_fn()
                 _warmup_log("Step 2.5 done: reranker ONNX session loaded")
             else:
-                _warmup_log(
-                    f"Step 2.5 SKIP: {type(r).__name__} has no _load() — "
-                    f"nothing to eager-load"
-                )
+                _warmup_log(f"Step 2.5 SKIP: {type(r).__name__} has no _load() — nothing to eager-load")
         except Exception as _eager_err:
-            _warmup_log(
-                f"Step 2.5 FAILED (continuing with lazy init fallback): {_eager_err}"
-            )
+            _warmup_log(f"Step 2.5 FAILED (continuing with lazy init fallback): {_eager_err}")
         _warmup_log("Step 3: MemoryStore init...")
         _store_obj = MemoryStore(data_dir=DATA_DIR, embedding_provider=p, reranker=r)
         _warmup_log("Step 3 done")
         with _store_lock:
             if _store is None:
                 _store = _store_obj
+            active_store = _store
         try:
             tokenize_for_fts("分词")
         except Exception as exc:
@@ -451,6 +448,9 @@ def _background_warmup() -> None:
             _unload_mgr.touch()
         except Exception:
             pass
+        # 若存在历史 pending 或 _init_chroma 因模型切换重填了 pending，唤醒后台索引线程
+        if _pending_count(active_store.db_path) > 0:
+            _index_queue.set()
         _warmup_log("Warmup COMPLETE")
     except Exception as e:
         _warmup_state = "failed"
@@ -491,11 +491,13 @@ def _index_worker() -> None:
         _index_queue.clear()
         try:
             with _deep_search_lock:
-                get_store().flush_index()
                 try:
-                    _unload_mgr.touch()
-                except Exception:
-                    pass
+                    get_store().flush_index()
+                finally:
+                    try:
+                        _unload_mgr.touch()
+                    except Exception:
+                        pass
         except Exception:
             logger.exception("Index pending, retrying in 10s")
             if _index_stop.wait(10.0):
@@ -503,10 +505,11 @@ def _index_worker() -> None:
             _index_queue.set()
 
 
-def _pending_count() -> int:
-    if not os.path.exists(DB_PATH):
+def _pending_count(db_path: str | None = None) -> int:
+    path = db_path or DB_PATH
+    if not os.path.exists(path):
         return 0
-    with closing(_db()) as db:
+    with closing(_db(path)) as db:
         try:
             return int(db.execute("SELECT COUNT(*) FROM pending").fetchone()[0])
         except sqlite3.OperationalError:
@@ -516,8 +519,8 @@ def _pending_count() -> int:
 # ──────────────────────────────────────────────────────────────
 # Direct SQLite helpers (instant, no models)
 # ──────────────────────────────────────────────────────────────
-def _db() -> sqlite3.Connection:
-    db = sqlite3.connect(DB_PATH)
+def _db(db_path: str | None = None) -> sqlite3.Connection:
+    db = sqlite3.connect(db_path or DB_PATH)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout=5000")
     return db
@@ -527,9 +530,7 @@ def _list_recent(limit: int = 10) -> list[dict[str, Any]]:
     if not os.path.exists(DB_PATH):
         return []
     with closing(_db()) as db:
-        rows = db.execute(
-            "SELECT * FROM memories ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
+        rows = db.execute("SELECT * FROM memories ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -597,9 +598,7 @@ def _delete_full(memory_id: int) -> bool:
     try:
         db.execute("BEGIN IMMEDIATE")
         # Read original data for FTS5 content-sync delete
-        row = db.execute(
-            "SELECT title, text, tags FROM memories WHERE id = ?", (memory_id,)
-        ).fetchone()
+        row = db.execute("SELECT title, text, tags FROM memories WHERE id = ?", (memory_id,)).fetchone()
         if not row:
             db.rollback()
             return False
@@ -607,8 +606,7 @@ def _delete_full(memory_id: int) -> bool:
         tok_title = tokenize_for_fts(row["title"])
         tok_text = tokenize_for_fts(row["text"])
         db.execute(
-            "INSERT INTO memories_fts(memories_fts, rowid, title, text, tags) "
-            "VALUES ('delete', ?, ?, ?, ?)",
+            "INSERT INTO memories_fts(memories_fts, rowid, title, text, tags) VALUES ('delete', ?, ?, ?, ?)",
             (memory_id, tok_title, tok_text, row["tags"]),
         )
         # Delete from SQLite (AFTER DELETE trigger enqueues tombstone in pending)
@@ -626,9 +624,7 @@ def _delete_full(memory_id: int) -> bool:
     return deleted
 
 
-def _update_in_sqlite(
-    memory_id: int, updates: dict[str, Any]
-) -> tuple[dict[str, Any] | None, set[str] | None]:
+def _update_in_sqlite(memory_id: int, updates: dict[str, Any]) -> tuple[dict[str, Any] | None, set[str] | None]:
     """
     部分更新 SQLite + FTS5。
 
@@ -660,12 +656,14 @@ def _update_in_sqlite(
                 new_val = updates[field]
                 if new_val != old[field]:
                     changed.add(field)
-                set_clauses.append(f"{field} = ?")
-                params.append(new_val)
+                    set_clauses.append(f"{field} = ?")
+                    params.append(new_val)
 
-        if not set_clauses:
+        # Avoid executing a no-op UPDATE that would fire pending_UPDATE and poison
+        # the outbox without waking _index_worker.
+        if not changed:
             db.rollback()
-            return old, set()  # nothing to update
+            return old, set()  # nothing actually changed
 
         # Always bump updated_at
         now = datetime.now(timezone.utc).isoformat()
@@ -682,8 +680,7 @@ def _update_in_sqlite(
         tok_old_title = tokenize_for_fts(old["title"])
         tok_old_text = tokenize_for_fts(old["text"])
         db.execute(
-            "INSERT INTO memories_fts(memories_fts, rowid, title, text, tags) "
-            "VALUES ('delete', ?, ?, ?, ?)",
+            "INSERT INTO memories_fts(memories_fts, rowid, title, text, tags) VALUES ('delete', ?, ?, ?, ?)",
             (memory_id, tok_old_title, tok_old_text, old["tags"]),
         )
 
@@ -701,9 +698,7 @@ def _update_in_sqlite(
         db.commit()
 
         # Re-read full record after update
-        updated_row = db.execute(
-            "SELECT * FROM memories WHERE id = ?", (memory_id,)
-        ).fetchone()
+        updated_row = db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
     except Exception:
         db.rollback()
         raise
@@ -726,9 +721,7 @@ def _get_stats() -> dict[str, Any]:
         total = db.execute("SELECT COUNT(*) as cnt FROM memories").fetchone()["cnt"]
         latest = db.execute("SELECT title FROM memories ORDER BY id DESC LIMIT 1").fetchone()
         projects: dict[str, int] = {}
-        for row in db.execute(
-            "SELECT project, COUNT(*) as cnt FROM memories WHERE project != '' GROUP BY project"
-        ):
+        for row in db.execute("SELECT project, COUNT(*) as cnt FROM memories WHERE project != '' GROUP BY project"):
             projects[row["project"]] = row["cnt"]
 
     # Per-model load state — checks whether the ONNX InferenceSession is
@@ -739,16 +732,12 @@ def _get_stats() -> dict[str, Any]:
     if _store is not None:
         try:
             _p = getattr(_store, "_provider", None)
-            embedding_loaded = bool(
-                _p is not None and hasattr(_p, "is_loaded") and _p.is_loaded()
-            )
+            embedding_loaded = bool(_p is not None and hasattr(_p, "is_loaded") and _p.is_loaded())
         except Exception:
             pass
         try:
             _r = getattr(_store, "_reranker", None)
-            reranker_loaded = bool(
-                _r is not None and hasattr(_r, "is_loaded") and _r.is_loaded()
-            )
+            reranker_loaded = bool(_r is not None and hasattr(_r, "is_loaded") and _r.is_loaded())
         except Exception:
             pass
 
@@ -876,12 +865,14 @@ class AkariMemHandler(BaseHTTPRequestHandler):
     def parse_request(self) -> bool:
         if not super().parse_request():
             return False
-        host_header = self.headers.get("Host")
-        origin_header = self.headers.get("Origin")
-        if not _is_valid_loopback_host_header(host_header):
+        host_headers = self.headers.get_all("Host") or []
+        origin_headers = self.headers.get_all("Origin") or []
+        if len(host_headers) != 1 or not _is_valid_loopback_host_header(host_headers[0]):
             self.send_error(403, "Forbidden Host header")
             return False
-        if origin_header is not None and not _is_valid_loopback_origin_header(origin_header):
+        if len(origin_headers) > 1 or (
+            len(origin_headers) == 1 and not _is_valid_loopback_origin_header(origin_headers[0])
+        ):
             self.send_error(403, "Forbidden Origin header")
             return False
         return True
@@ -965,33 +956,39 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                 except (ValueError, json.JSONDecodeError):
                     self._json({"error": "invalid project filter"}, 400)
                     return
-                try:
-                    _unload_mgr.touch()
-                except Exception:
-                    pass
                 # 串行化深度搜索 (一次只一个推理, 防爆 VRAM)
                 with _deep_search_lock:
                     try:
-                        results = get_store().deep_search(
-                            q,
-                            limit,
-                            project=project,
-                            tags=tags,
-                            projects=projects,
-                            exclude_projects=exclude_projects,
-                        )
-                        mode = "hybrid"
-                    except Exception:
-                        logger.exception("Vector search unavailable, falling back to FTS")
-                        results = _quick_search(
-                            q,
-                            limit,
-                            project=project,
-                            tags=tags,
-                            projects=projects,
-                            exclude_projects=exclude_projects,
-                        )
-                        mode = "fts-fallback"
+                        try:
+                            _unload_mgr.touch()
+                        except Exception:
+                            pass
+                        try:
+                            results = get_store().deep_search(
+                                q,
+                                limit,
+                                project=project,
+                                tags=tags,
+                                projects=projects,
+                                exclude_projects=exclude_projects,
+                            )
+                            mode = "hybrid"
+                        except Exception:
+                            logger.exception("Vector search unavailable, falling back to FTS")
+                            results = _quick_search(
+                                q,
+                                limit,
+                                project=project,
+                                tags=tags,
+                                projects=projects,
+                                exclude_projects=exclude_projects,
+                            )
+                            mode = "fts-fallback"
+                    finally:
+                        try:
+                            _unload_mgr.touch()
+                        except Exception:
+                            pass
                 self._json(results, search_mode=mode)
 
             elif path == "/memory":
@@ -1038,10 +1035,6 @@ class AkariMemHandler(BaseHTTPRequestHandler):
         try:
             if path == "/embed":
                 try:
-                    _unload_mgr.touch()
-                except Exception:
-                    pass
-                try:
                     body = self._body()
                 except (ValueError, OverflowError):
                     self._json({"error": "invalid JSON object"}, 400)
@@ -1053,19 +1046,31 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                 ):
                     self._json({"error": "invalid embedding request"}, 400)
                     return
+                mismatch_error: dict[str, Any] | None = None
+                vectors: list[list[float]] = []
                 with _deep_search_lock:
-                    store = get_store()
-                    if body["model"] != store._provider.model_name:
-                        self._json(
-                            {
+                    try:
+                        try:
+                            _unload_mgr.touch()
+                        except Exception:
+                            pass
+                        store = get_store()
+                        if body["model"] != store._provider.model_name:
+                            mismatch_error = {
                                 "error": "incompatible model",
                                 "requested": body["model"],
                                 "active": store._provider.model_name,
-                            },
-                            409,
-                        )
-                        return
-                    vectors = store._provider.embed(body["texts"]) if body["texts"] else []
+                            }
+                        elif body["texts"]:
+                            vectors = store._provider.embed(body["texts"])
+                    finally:
+                        try:
+                            _unload_mgr.touch()
+                        except Exception:
+                            pass
+                if mismatch_error is not None:
+                    self._json(mismatch_error, 409)
+                    return
                 self._json(vectors)
 
             elif path == "/save":
@@ -1079,11 +1084,7 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                 tags = body.get("tags", "")
                 project = body.get("project", "")
                 source = body.get("source", "api")
-                if (
-                    not all(isinstance(v, str) for v in (title, text, tags, project, source))
-                    or not title
-                    or not text
-                ):
+                if not all(isinstance(v, str) for v in (title, text, tags, project, source)) or not title or not text:
                     self._json({"error": "title and text required"}, 400)
                     return
                 # Fast path: SQLite + FTS5 同步落盘 (trigger 写入 pending)
@@ -1108,9 +1109,7 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                 logger.info("Shutdown requested via HTTP")
                 self._json({"status": "shutting down", "pid": os.getpid()})
                 # 延迟关闭 (让响应发出去)
-                threading.Thread(
-                    target=_graceful_shutdown, daemon=True, name="shutdown"
-                ).start()
+                threading.Thread(target=_graceful_shutdown, daemon=True, name="shutdown").start()
 
             else:
                 self._json({"error": "not found"}, 404)
@@ -1227,10 +1226,7 @@ def _self_shutdown_watchdog() -> None:
         if last == 0:
             idle = time.monotonic() - _START_TIME
         if idle >= DAEMON_IDLE_SHUTDOWN:
-            logger.info(
-                f"Daemon idle for {idle:.0f}s "
-                f"(>= {DAEMON_IDLE_SHUTDOWN:.0f}s), self-shutting-down"
-            )
+            logger.info(f"Daemon idle for {idle:.0f}s (>= {DAEMON_IDLE_SHUTDOWN:.0f}s), self-shutting-down")
             _graceful_shutdown()
             return
 
@@ -1286,7 +1282,7 @@ def _write_pidfile(port: int) -> None:
 
 
 def main() -> None:
-    global _httpd
+    global _httpd, _warmup_state
 
     if "--daemon" in sys.argv:
         _redirect_daemon_stdio(DATA_DIR)
@@ -1297,19 +1293,14 @@ def main() -> None:
 
     # 单例检查: 端口被占用 = 已有 daemon 在跑, 静默退出
     if not _check_port_available(DAEMON_HOST, port):
-        logger.info(
-            f"Port {DAEMON_HOST}:{port} already in use — "
-            f"another daemon instance is running. Exiting."
-        )
+        logger.info(f"Port {DAEMON_HOST}:{port} already in use — another daemon instance is running. Exiting.")
         sys.exit(0)
 
     try:
         _httpd = ThreadingHTTPServer((DAEMON_HOST, port), AkariMemHandler)
     except OSError as e:
         # 二次校验 (race: 别人在两次 check 之间抢占了 port)
-        logger.info(
-            f"Failed to bind {DAEMON_HOST}:{port}: {e}. Another daemon won the race."
-        )
+        logger.info(f"Failed to bind {DAEMON_HOST}:{port}: {e}. Another daemon won the race.")
         sys.exit(0)
 
     MemoryStore.init_sqlite(DB_PATH)
@@ -1317,14 +1308,16 @@ def main() -> None:
         _index_queue.set()
 
     _write_pidfile(port)
-    logger.info(
-        f"akari-mem daemon started on http://{DAEMON_HOST}:{port} (pid={os.getpid()})"
-    )
+    logger.info(f"akari-mem daemon started on http://{DAEMON_HOST}:{port} (pid={os.getpid()})")
     logger.info(
         f"  config: embedding.mode={_emb_mode}, rerank.mode={_rnk_mode}, "
         f"idle_unload={_iu_enabled} ({_iu_timeout:.0f}s), "
         f"idle_shutdown={DAEMON_IDLE_SHUTDOWN:.0f}s"
     )
+
+    # 在拉起后台线程前标记 loading，避免 _index_worker 在 warmup sleep(0.5) 期间
+    # 误判为 idle 并同步重复加载模型
+    _warmup_state = "loading"
 
     # 启动后台线程
     threading.Thread(target=_background_warmup, daemon=True, name="warmup").start()
@@ -1339,9 +1332,7 @@ def main() -> None:
             daemon=True,
             name="self-shutdown",
         ).start()
-        logger.info(
-            f"Self-shutdown watchdog: idle_timeout={DAEMON_IDLE_SHUTDOWN:.0f}s"
-        )
+        logger.info(f"Self-shutdown watchdog: idle_timeout={DAEMON_IDLE_SHUTDOWN:.0f}s")
 
     # 注册 SIGTERM/SIGINT 处理
     def _on_signal(signum: int, frame: Any) -> None:
