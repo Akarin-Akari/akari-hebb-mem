@@ -71,10 +71,17 @@ def _redirect_daemon_stdio(data_dir: str) -> None:
         pass
 
 
+_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+_SRC_ROOT = os.path.dirname(_PROJECT_ROOT)
+if _SRC_ROOT not in sys.path:
+    sys.path.insert(0, _SRC_ROOT)
+
+from akari_mem.env_loader import resolve_config, setup  # noqa: E402
+
+setup()
+
 if "--daemon" in sys.argv:
-    _SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
-    _DATA_DIR = os.path.join(_SERVER_DIR, "data")
-    _redirect_daemon_stdio(_DATA_DIR)
+    _redirect_daemon_stdio(resolve_config()["data_dir"])
 
 # ──────────────────────────────────────────────────────────────
 # CRITICAL: Preload CUDA + cuDNN DLLs from PyTorch's bundled runtime
@@ -148,15 +155,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-_SRC_ROOT = os.path.dirname(_PROJECT_ROOT)
-if _SRC_ROOT not in sys.path:
-    sys.path.insert(0, _SRC_ROOT)
-
-from akari_mem.env_loader import resolve_config, setup
-
-setup()
-
 # ──────────────────────────────────────────────────────────────
 # CRITICAL: Remove polluting global Python 3.14 paths from sys.path
 # 与 server.py 保持一致
@@ -179,22 +177,12 @@ try:
 except ImportError:
     pass
 
-from akari_mem.store import MemoryStore
-from akari_mem.tokenizer import tokenize_for_fts, tokenize_query
-
-CONFIG_PATH = os.path.join(_PROJECT_ROOT, "config.json")
+from akari_mem.store import MemoryStore  # noqa: E402
+from akari_mem.tokenizer import tokenize_for_fts, tokenize_query  # noqa: E402
 
 
 def load_config() -> dict[str, Any]:
-    defaults: dict[str, Any] = {
-        "data_dir": os.path.join(_PROJECT_ROOT, "data"),
-        "embedding": {"mode": "default"},
-        "log_level": "INFO",
-    }
-    if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            defaults.update(json.load(f))
-    return resolve_config(defaults)
+    return resolve_config()
 
 
 config = load_config()

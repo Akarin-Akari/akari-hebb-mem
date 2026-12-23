@@ -109,6 +109,56 @@ def test_env_loader_akari_model_cache_and_data_dir_env(
     assert cfg["rerank"]["cache_dir"] == str(tmp_path / "akari_models")
 
 
+def test_env_loader_port_env_overrides_config_and_expands_tilde(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from akari_mem.env_loader import resolve_config
+
+    kb_home = tmp_path / "kb"
+    kb_home.mkdir()
+    (kb_home / "config.json").write_text(
+        json.dumps({"daemon": {"port": 38888}, "data_dir": "~/cfg-data"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AKARI_MEM_HOME", str(kb_home))
+    monkeypatch.setenv("AKARI_MEM_PORT", "39999")
+    monkeypatch.delenv("AKARI_MEM_DATA_DIR", raising=False)
+    monkeypatch.setenv("AKARI_MODEL_CACHE", "~/akari-cache")
+
+    # AKARI_MEM_PORT overrides config.json daemon.port, and ~/ data_dir expands cleanly
+    resolved = resolve_config()
+    assert resolved["daemon"]["port"] == 39999
+    assert resolved["data_dir"] == os.path.expanduser("~/cfg-data")
+    assert os.path.isabs(resolved["data_dir"])
+    assert "~" not in resolved["data_dir"]
+    assert resolved["embedding"]["cache_dir"] == os.path.expanduser("~/akari-cache")
+
+    # AKARI_MEM_PORT also overrides explicit user_cfg daemon.port, and AKARI_MEM_DATA_DIR expands ~
+    monkeypatch.setenv("AKARI_MEM_DATA_DIR", "~/env-data")
+    resolved_user = resolve_config({"daemon": {"port": 37777}, "data_dir": "/ignored"})
+    assert resolved_user["daemon"]["port"] == 39999
+    assert resolved_user["data_dir"] == os.path.expanduser("~/env-data")
+    assert os.path.isabs(resolved_user["data_dir"])
+    assert "~" not in resolved_user["data_dir"]
+
+
+def test_env_loader_init_from_example_writes_to_stderr_not_stdout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from akari_mem import env_loader
+
+    (tmp_path / ".env.example").write_text("AKARI_MEM_PORT=37801\n", encoding="utf-8")
+    monkeypatch.setattr(env_loader, "_PROJECT_ROOT", str(tmp_path))
+
+    copied = env_loader._init_from_example(".env")
+    assert copied is True
+    assert (tmp_path / ".env").is_file()
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[akari-mem] Initialized '.env'" in captured.err
+
+
 # ──────────────────────────────────────────────────────────────────────
 # 2. daemon_client + SearchRows tests
 # ──────────────────────────────────────────────────────────────────────
@@ -400,6 +450,73 @@ def test_sqlite_hot_backup_detects_tamper_and_missing_files(tmp_path: Path) -> N
     assert verify_backup(manifest_path) is False
 
 
+def test_create_snapshot_unlinks_orphaned_target_when_manifest_publish_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from akari_mem import backup
+
+    db_path = tmp_path / "source.db"
+    _seed_sqlite_db(db_path)
+
+    # Case 1: Manifest link races with existing file -> target MUST be unlinked
+    dest_race = tmp_path / "out_race" / "snap.db"
+    dest_race.parent.mkdir()
+    real_link = os.link
+    link_calls = 0
+
+    def fail_on_manifest_link(src: Any, dst: Any) -> None:
+        nonlocal link_calls
+        link_calls += 1
+        if link_calls == 2:
+            raise FileExistsError("manifest race")
+        real_link(src, dst)
+
+    monkeypatch.setattr(os, "link", fail_on_manifest_link)
+    with pytest.raises(backup.SnapshotError) as exc_info:
+        backup.create_snapshot(db_path, dest_race)
+    assert exc_info.value.code == "DESTINATION_EXISTS"
+    assert not dest_race.exists()
+    assert not Path(str(dest_race) + ".json").exists()
+    assert list(dest_race.parent.iterdir()) == []
+
+    # Case 2: Post-target-link check fails (e.g., deadline or sidecar) -> target MUST be unlinked
+    monkeypatch.setattr(os, "link", real_link)
+    dest_sidecar = tmp_path / "out_sidecar" / "snap.db"
+    dest_sidecar.parent.mkdir()
+    real_check_sidecars = backup._check_destination_sidecars
+    sidecar_calls = 0
+
+    def fail_after_target_link(path: Path) -> None:
+        nonlocal sidecar_calls
+        sidecar_calls += 1
+        if sidecar_calls == 3:
+            raise backup.SnapshotError("DESTINATION_EXISTS", "sidecar appeared")
+        real_check_sidecars(path)
+
+    monkeypatch.setattr(backup, "_check_destination_sidecars", fail_after_target_link)
+    with pytest.raises(backup.SnapshotError) as exc_info2:
+        backup.create_snapshot(db_path, dest_sidecar)
+    assert exc_info2.value.code == "DESTINATION_EXISTS"
+    assert not dest_sidecar.exists()
+    assert not Path(str(dest_sidecar) + ".json").exists()
+    assert list(dest_sidecar.parent.iterdir()) == []
+
+    # Case 3: Pre-existing target (race on first os.link) MUST NOT be deleted
+    monkeypatch.setattr(backup, "_check_destination_sidecars", real_check_sidecars)
+    dest_pre = tmp_path / "out_pre" / "snap.db"
+    dest_pre.parent.mkdir()
+
+    def race_before_target_link(src: Any, dst: Any) -> None:
+        Path(dst).write_bytes(b"pre-existing-content")
+        raise FileExistsError("target appeared")
+
+    monkeypatch.setattr(os, "link", race_before_target_link)
+    with pytest.raises(backup.SnapshotError) as exc_info3:
+        backup.create_snapshot(db_path, dest_pre)
+    assert exc_info3.value.code == "DESTINATION_EXISTS"
+    assert dest_pre.read_bytes() == b"pre-existing-content"
+
+
 # ──────────────────────────────────────────────────────────────────────
 # 4. server.py tests (8 tools, FastMCP, degraded banner, offline guard, fd 2)
 # ──────────────────────────────────────────────────────────────────────
@@ -479,6 +596,71 @@ def test_server_offline_maintenance_guard_refuses_when_daemon_running(
     for flag in ("--rebuild", "--migrate", "--rebuild-fts", "rebuild-fts"):
         with pytest.raises(SystemExit):
             server.main([flag])
+
+
+def test_server_mutating_tools_ensure_daemon_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from akari_mem import server
+
+    events: list[str] = []
+
+    class _SpyClient:
+        base_url = "http://127.0.0.1:37801"
+
+        def __init__(self, alive: bool) -> None:
+            self._alive = alive
+
+        def ensure_running(self, auto_spawn: bool | None = None) -> bool:
+            events.append("ensure")
+            return self._alive
+
+        def save_memory(self, **kwargs: Any) -> dict[str, Any]:
+            events.append("save")
+            return {"id": 11, "pending_index": 0, "warmup": "ready"}
+
+        def update_memory(self, memory_id: int, **kwargs: Any) -> dict[str, Any]:
+            events.append("update")
+            return {"changed_fields": sorted(kwargs.keys()), "reindex_queued": True}
+
+        def delete_memory(self, memory_id: int) -> dict[str, Any]:
+            events.append("delete")
+            return {"deleted": True}
+
+    # 1) When daemon spawns/is running: ensure runs pre-flight before each mutating call
+    monkeypatch.setattr(server, "_client", _SpyClient(alive=True))
+
+    save_out = asyncio.run(server.save_memory("Title", "Body"))
+    assert "#11" in save_out
+    assert events == ["ensure", "save"]
+
+    events.clear()
+    upd_out = asyncio.run(server.update_memory(11, title="New"))
+    assert "Memory #11 updated." in upd_out
+    assert events == ["ensure", "update"]
+
+    events.clear()
+    del_out = asyncio.run(server.delete_memory(11))
+    assert "Memory #11 deleted." in del_out
+    assert events == ["ensure", "delete"]
+
+    # No-op update with no fields returns early without calling ensure_running
+    events.clear()
+    noop_out = asyncio.run(server.update_memory(11))
+    assert "No fields to update" in noop_out
+    assert events == []
+
+    # 2) When ensure_running fails: mutating tools return daemon error without sending mutation
+    monkeypatch.setattr(server, "_client", _SpyClient(alive=False))
+    for coro in (
+        server.save_memory("Title", "Body"),
+        server.update_memory(11, title="New"),
+        server.delete_memory(11),
+    ):
+        events.clear()
+        out = asyncio.run(coro)
+        assert "[daemon error]" in out
+        assert events == ["ensure"]
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -645,3 +827,68 @@ def test_session_start_hook_reads_sqlite_readonly_without_daemon(
     rc_missing = session_start.main()
     assert rc_missing == 0
     assert capsys.readouterr().err == ""
+
+
+def test_user_prompt_hook_and_api_server_share_kb_home_config_and_readonly_db(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from akari_mem import api_server, server
+    from akari_mem.hooks import user_prompt
+    from akari_mem.store import MemoryStore
+
+    kb_home = tmp_path / "unified_kb"
+    data_dir = kb_home / "data"
+    data_dir.mkdir(parents=True)
+    (kb_home / "config.json").write_text(
+        json.dumps({"daemon": {"port": 38444}}),
+        encoding="utf-8",
+    )
+
+    # Seed SQLite with FTS5 table using MemoryStore.init_sqlite
+    db_path = data_dir / "akari-mem.db"
+    MemoryStore.init_sqlite(str(db_path))
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO memories (title, text, tags, project, source, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("Unified Config Note", "Deployment playbook for kubernetes", "k8s", "infra", "test", "2026-01-01", "2026-01-01"),
+        )
+        conn.execute(
+            "INSERT INTO memories_fts (rowid, title, text, tags) VALUES (1, ?, ?, ?)",
+            ("Unified Config Note", "Deployment playbook for kubernetes", "k8s"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setenv("AKARI_MEM_HOME", str(kb_home))
+    monkeypatch.delenv("AKARI_MEM_DATA_DIR", raising=False)
+    monkeypatch.delenv("AKARI_MEM_PORT", raising=False)
+
+    # api_server.load_config() and server.load_config() MUST resolve identically
+    api_cfg = api_server.load_config()
+    srv_cfg = server.load_config()
+    assert api_cfg["data_dir"] == srv_cfg["data_dir"] == str(data_dir)
+    assert api_cfg["daemon"]["port"] == srv_cfg["daemon"]["port"] == 38444
+
+    # user_prompt hook opens <kb_home>/data/akari-mem.db in strict read-only mode (mode=ro, uri=True)
+    connect_calls: list[tuple[Any, dict[str, Any]]] = []
+    real_connect = sqlite3.connect
+
+    def spy_connect(database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connect_calls.append((database, kwargs))
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", spy_connect)
+
+    rc = user_prompt.main(json.dumps({"user_prompt": "kubernetes deployment playbook"}))
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Unified Config Note" in captured.err
+    assert len(connect_calls) == 1
+    db_uri, connect_kwargs = connect_calls[0]
+    assert isinstance(db_uri, str) and "mode=ro" in db_uri
+    assert str(data_dir.resolve().as_uri()) in db_uri
+    assert connect_kwargs.get("uri") is True

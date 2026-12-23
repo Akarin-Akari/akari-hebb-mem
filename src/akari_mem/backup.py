@@ -291,6 +291,8 @@ def create_snapshot(
     """
     dl = _deadline(deadline)
     owned: list[tuple[Path, int, int]] = []
+    published_target: tuple[Path, int, int] | None = None
+    manifest_published = False
     try:
         if not isinstance(reason, str) or not reason.strip() or (run_id is not None and not isinstance(run_id, str)):
             raise SnapshotError("BACKUP_FAILED", "A nonempty reason and optional string run_id are required.")
@@ -310,6 +312,7 @@ def create_snapshot(
         _check_deadline(dl)
 
         fd, temporary = _partial(target, owned)
+        target_dev, target_ino = owned[-1][1], owned[-1][2]
         os.close(fd)
         with closing(_readonly(source, dl)) as reader, closing(
             sqlite3.connect(temporary, isolation_level=None, timeout=0.025)
@@ -348,9 +351,11 @@ def create_snapshot(
         _check_destination_sidecars(target)
         _check_deadline(dl)
         os.link(temporary, target)
+        published_target = (target, target_dev, target_ino)
         _check_destination_sidecars(target)
         _check_deadline(dl)
         os.link(manifest_temporary, manifest_path)
+        manifest_published = True
         return result
     except SnapshotError:
         raise
@@ -360,6 +365,8 @@ def create_snapshot(
         _check_deadline(dl)
         raise SnapshotError("BACKUP_FAILED", "Snapshot creation or manifest publication failed.") from error
     finally:
+        if published_target is not None and not manifest_published:
+            _clean_partials([published_target])
         _clean_partials(owned)
 
 
