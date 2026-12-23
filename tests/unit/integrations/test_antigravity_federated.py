@@ -171,7 +171,7 @@ def test_observed_recall_passes_akari_through_domain_and_judge(monkeypatch) -> N
             return_value=RewriteDecision(need_memory=True, domain="tech_eng", query="Hebb 检索公式", status="ok", elapsed_ms=10.0),
         ),
         patch("hebb.integrations.antigravity.hooks._fetch_scoped_pair", return_value=([], [])),
-        patch("hebb.integrations.antigravity.hooks.search_akari_mem", return_value=[akari_legal, akari_tech]),
+        patch("hebb.retrieval.federated.search_knowledge_sidecar", return_value=[akari_legal, akari_tech]),
         patch(
             "hebb.integrations.antigravity.hooks.judge_memories",
             return_value=JudgeDecision(kept_indices=[0], topic="Hebb检索", reason="直接相关", status="ok", elapsed_ms=12.0),
