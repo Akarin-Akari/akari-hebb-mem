@@ -101,7 +101,8 @@ def _match_domain(text: str) -> str | None:
 def infer_memory_domain(mem: dict[str, Any]) -> tuple[str, str]:
     """Derive canonical domain and project label from hebb or ``akari-mem`` fields."""
     meta = mem.get("metadata") or {}
-    extra = meta.get("extra") if isinstance(meta.get("extra"), dict) else {}
+    raw_extra = meta.get("extra")
+    extra: dict[str, Any] = raw_extra if isinstance(raw_extra, dict) else {}
     orig_proj = str(
         extra.get("original_project") or mem.get("project") or meta.get("project") or ""
     ).strip()
@@ -289,8 +290,11 @@ def judge_memories(
         for chk in parsed["checks"]:
             if not isinstance(chk, dict):
                 continue
+            raw_i = chk.get("i")
+            if raw_i is None:
+                continue
             try:
-                cid = int(chk.get("i"))
+                cid = int(raw_i)
             except (TypeError, ValueError):
                 continue
             same_t = chk.get("same_topic") if isinstance(chk.get("same_topic"), bool) else None

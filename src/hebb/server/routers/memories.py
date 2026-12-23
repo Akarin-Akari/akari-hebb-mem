@@ -142,13 +142,16 @@ async def update_memory(
     existing = await store.get(memory_id)
     if existing and (existing.source == "engineering" or getattr(data.metadata, "engineering_project", None)):
         raise HTTPException(status_code=422, detail="Engineering evidence and scope are immutable")
-    memory = await store.update(memory_id, data)
-    if not memory:
+    if existing is None:
         raise HTTPException(status_code=404, detail="Memory not found")
-    # Re-embed if content changed
+    # Compute embedding first so an embedder failure never leaves content updated with a stale vector.
     if data.content is not None:
         embedding = await embedder.embed(data.content)
-        await store.update_embedding(memory_id, embedding)
+        memory = await store.update(memory_id, data, embedding=embedding)
+    else:
+        memory = await store.update(memory_id, data)
+    if not memory:
+        raise HTTPException(status_code=404, detail="Memory not found")
     return memory
 
 

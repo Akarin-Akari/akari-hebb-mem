@@ -24,6 +24,15 @@ async def initialize_pg_schema(pool: asyncpg.Pool, embedding_dim: int = 384) -> 
         """)
 
         await conn.execute("""
+            CREATE TABLE IF NOT EXISTS seen_turns (
+                host       TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                turn       INTEGER NOT NULL,
+                PRIMARY KEY (host, session_id, turn)
+            )
+        """)
+
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS memories (
                 id                TEXT PRIMARY KEY,
                 partition_id      TEXT NOT NULL,
