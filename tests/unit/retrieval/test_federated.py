@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
 import time
@@ -16,9 +17,12 @@ from akari_mem.tokenizer import tokenize_for_fts
 from hebb.config.settings import Settings
 from hebb.config.tracking import project_key
 from hebb.retrieval.federated import (
+    _fts_terms,
+    _readonly_sqlite_uri,
     excluded_knowledge_projects,
     federated_recall,
     merge_federated_candidates,
+    normalize_akari_record,
     search_knowledge_sidecar,
 )
 
@@ -232,10 +236,11 @@ def test_search_knowledge_sidecar_http_happy_path_and_query_params(tmp_path: Pat
         params={"q": "direct search", "limit": 5, "exclude_projects": "secret-a,secret-b"},
         timeout=2.0,
     )
+    expected_score = 1.0 / (1.0 + math.exp(-0.91))
     assert hits == [
         {
-            "score": 0.91,
-            "relevance_score": 0.91,
+            "score": pytest.approx(expected_score),
+            "relevance_score": pytest.approx(expected_score),
             "source": "akari_mem",
             "memory": {
                 "id": "akari:42",
@@ -409,3 +414,283 @@ def test_federated_recall_concurrent_partial_failure_and_nonblocking_timeout(tmp
         assert k_hits == sample_kb
     finally:
         release_hebb.set()
+
+
+def test_sqlite_readonly_uri_special_chars_and_immutability(tmp_path: Path) -> None:
+    special_dir = tmp_path / "dir #1?q=50% with spaces"
+    special_dir.mkdir(parents=True)
+    db_path = special_dir / "akari-mem.db"
+    _create_tokenized_kb_db(
+        db_path,
+        [(10, "Special URI Note", "Safe readonly lookup across special path characters", "uri,ro", "personal")],
+    )
+
+    uri = _readonly_sqlite_uri(db_path)
+    assert "%23" in uri
+    assert "%3F" in uri
+    assert "%25" in uri
+    assert "%20" in uri
+    assert uri.endswith("?mode=ro")
+
+    # Opening the exact read-only URI must reject mutations.
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("INSERT INTO memories (id, title, text) VALUES (99, 'bad', 'write')")
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("DELETE FROM memories WHERE id = 10")
+    finally:
+        conn.close()
+
+    before_bytes = db_path.read_bytes()
+    settings = Settings(akari_mem_url="http://127.0.0.1:59999", akari_mem_db_path=str(db_path))
+    hits = search_knowledge_sidecar("readonly lookup", settings=settings, limit=5, timeout=0.0)
+    assert [h["memory"]["id"] for h in hits] == ["akari:10"]
+    assert db_path.read_bytes() == before_bytes
+    assert not list(special_dir.glob("*.db-*"))
+    assert not list(tmp_path.rglob("*.npz"))
+
+
+def test_sqlite_fts5_escaping_and_and_to_or_fallback(tmp_path: Path) -> None:
+    db_path = tmp_path / "akari-mem.db"
+    _create_tokenized_kb_db(
+        db_path,
+        [
+            (1, "Alpha Beta Doc", "Contains alpha and beta together", "t1", ""),
+            (2, "Alpha Only Doc", "Contains alpha without the second word", "t2", ""),
+            (3, "Hebb Rerank Guide", "Cross encoder rerank calibration notes", "hebb", "career"),
+        ],
+    )
+    settings = Settings(akari_mem_url="http://127.0.0.1:59999", akari_mem_db_path=str(db_path))
+
+    # Quotes (balanced and unterminated) must not raise FTS5 syntax errors.
+    quote_hits = search_knowledge_sidecar('hebb "rerank" "unterminated', settings=settings, limit=5, timeout=0.0)
+    assert any(h["memory"]["id"] == "akari:3" for h in quote_hits)
+
+    # Boolean and NEAR operators are escaped as literal tokens and fall back safely to OR.
+    op_hits = search_knowledge_sidecar("NOT AND OR NEAR/2 hebb", settings=settings, limit=5, timeout=0.0)
+    assert any(h["memory"]["id"] == "akari:3" for h in op_hits)
+
+    # Column-filter syntax (col:term) must not raise "no such column" errors.
+    col_hits = search_knowledge_sidecar("bogus_col:missing hebb", settings=settings, limit=5, timeout=0.0)
+    assert any(h["memory"]["id"] == "akari:3" for h in col_hits)
+    assert search_knowledge_sidecar("bogus_col:only", settings=settings, limit=5, timeout=0.0) == []
+
+    # Punctuation-only queries yield zero FTS terms and empty results cleanly.
+    assert _fts_terms('!!! ??? --- """ ()* :') == []
+    assert search_knowledge_sidecar('!!! ??? --- """ ()* :', settings=settings, limit=5, timeout=0.0) == []
+
+    # AND succeeds when a row matches all terms (does not widen to OR).
+    and_hits = search_knowledge_sidecar("alpha beta", settings=settings, limit=5, timeout=0.0)
+    assert [h["memory"]["id"] for h in and_hits] == ["akari:1"]
+
+    # AND fails (0 rows) -> falls back to OR and retrieves rows matching surviving terms.
+    or_hits = search_knowledge_sidecar("alpha nonexistent_xyz_term", settings=settings, limit=5, timeout=0.0)
+    assert {h["memory"]["id"] for h in or_hits} == {"akari:1", "akari:2"}
+
+
+def test_known_denied_engineering_repos_from_engineering_sqlite(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws #1?% space"
+    workspace.mkdir(parents=True)
+    denied_parent = tmp_path / "denied-root"
+    deep_denied = denied_parent / "org" / "team" / "deep-denied-repo"
+    (deep_denied / ".git").mkdir(parents=True)
+
+    # Linked worktree stored outside denied_parent whose gitdir lives inside denied_parent.
+    external_wt = tmp_path / "ext-wt-from-db"
+    external_wt.mkdir()
+    wt_gitdir = deep_denied / ".git" / "worktrees" / "ext-wt-from-db"
+    wt_gitdir.mkdir(parents=True)
+    (external_wt / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+
+    allowed_repo = tmp_path / "allowed-repo"
+    (allowed_repo / ".git").mkdir(parents=True)
+
+    eng_db = workspace / "engineering.sqlite3"
+    conn = sqlite3.connect(eng_db)
+    try:
+        conn.execute("CREATE TABLE repositories (id INTEGER PRIMARY KEY, root TEXT)")
+        conn.executemany(
+            "INSERT INTO repositories (root) VALUES (?)",
+            [
+                (str(deep_denied),),
+                (str(external_wt),),
+                (str(allowed_repo),),
+                ("",),
+                (None,),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    settings = Settings(home_dir=workspace, engineering_denylist=[str(denied_parent)])
+    excluded = excluded_knowledge_projects(settings)
+    assert "deep-denied-repo" in excluded
+    assert project_key(deep_denied) in excluded
+    assert "ext-wt-from-db" in excluded
+    assert project_key(external_wt) in excluded
+    assert "allowed-repo" not in excluded
+    assert project_key(allowed_repo) not in excluded
+
+    # engineering.sqlite3 without a repositories table must degrade cleanly.
+    empty_ws = tmp_path / "empty-eng-ws"
+    empty_ws.mkdir()
+    conn2 = sqlite3.connect(empty_ws / "engineering.sqlite3")
+    try:
+        conn2.execute("CREATE TABLE unrelated (x INTEGER)")
+        conn2.commit()
+    finally:
+        conn2.close()
+    empty_settings = Settings(home_dir=empty_ws, engineering_denylist=[str(denied_parent)])
+    assert "deep-denied-repo" not in excluded_knowledge_projects(empty_settings)
+
+
+def test_normalize_akari_record_score_normalization_and_edge_cases() -> None:
+    # Negative cross-encoder logits map to positive (0, 0.5) via sigmoid (never negative).
+    neg = normalize_akari_record({"id": 1, "title": "T", "text": "B", "rerank_score": -0.3})
+    assert neg["score"] == pytest.approx(1.0 / (1.0 + math.exp(0.3)))
+    assert 0.0 < neg["score"] < 0.5
+    assert neg["relevance_score"] == neg["score"]
+
+    # Large positive and extreme logits stay bounded in [0.0, 1.0] without OverflowError.
+    large_pos = normalize_akari_record({"id": 2, "title": "T", "text": "B", "rerank_score": 6.0})
+    assert large_pos["score"] == pytest.approx(1.0 / (1.0 + math.exp(-6.0)))
+    assert 0.99 < large_pos["score"] < 1.0
+
+    extreme_pos = normalize_akari_record({"id": 3, "title": "T", "text": "B", "rerank_score": 1000.0})
+    extreme_neg = normalize_akari_record({"id": 4, "title": "T", "text": "B", "rerank_score": -1000.0})
+    assert extreme_pos["score"] == 1.0
+    assert extreme_neg["score"] == 0.0
+
+    # Strict monotonicity across 0 and 1 boundaries (no piecewise rank inversion).
+    logits = [-5.0, -0.3, 0.0, 0.5, 0.9, 1.0, 1.2, 6.0]
+    mapped = [normalize_akari_record({"id": i, "text": "x", "rerank_score": x})["score"] for i, x in enumerate(logits)]
+    assert all(0.0 <= s <= 1.0 for s in mapped)
+    assert mapped == sorted(mapped)
+    assert len(set(mapped)) == len(mapped)
+
+    # rrf_score (k=60 2-list max = 2/61) scales onto [0.0, 1.0] comparable to SQLite fallback (0.65).
+    rrf_single = normalize_akari_record({"id": 5, "text": "x", "rrf_score": 1.0 / 61.0})
+    rrf_mid = normalize_akari_record({"id": 6, "text": "x", "rrf_score": 0.025})
+    rrf_dual = normalize_akari_record({"id": 7, "text": "x", "rrf_score": 2.0 / 61.0})
+    rrf_neg = normalize_akari_record({"id": 8, "text": "x", "rrf_score": -0.01})
+    rrf_over = normalize_akari_record({"id": 9, "text": "x", "rrf_score": 0.5})
+    assert rrf_single["score"] == pytest.approx(0.5)
+    assert rrf_mid["score"] > 0.65
+    assert rrf_dual["score"] == pytest.approx(1.0)
+    assert rrf_neg["score"] == 0.0
+    assert rrf_over["score"] == 1.0
+    assert rrf_single["score"] < rrf_mid["score"] < rrf_dual["score"]
+
+    # score and vec_score clamp into [0.0, 1.0].
+    assert normalize_akari_record({"id": 10, "text": "x", "score": 0.75})["score"] == 0.75
+    assert normalize_akari_record({"id": 11, "text": "x", "score": 2.5})["score"] == 1.0
+    assert normalize_akari_record({"id": 12, "text": "x", "score": -0.4})["score"] == 0.0
+    assert normalize_akari_record({"id": 13, "text": "x", "vec_score": -0.2})["score"] == 0.0
+    assert normalize_akari_record({"id": 14, "text": "x", "vec_score": 0.82})["score"] == 0.82
+
+    # Invalid score types (bool, NaN, Inf, string) are skipped to next valid key or default_score.
+    for bad in (True, False, float("nan"), float("inf"), float("-inf"), "-", None):
+        fallback_to_rrf = normalize_akari_record({"id": 15, "text": "x", "rerank_score": bad, "rrf_score": 1.0 / 61.0})
+        assert fallback_to_rrf["score"] == pytest.approx(0.5)
+        fallback_to_default = normalize_akari_record({"id": 16, "text": "x", "rerank_score": bad}, default_score=0.58)
+        assert fallback_to_default["score"] == 0.58
+
+    # Missing score uses clamped default_score; non-finite default_score falls back to 0.60.
+    assert normalize_akari_record({"id": 17, "text": "x"})["score"] == 0.60
+    assert normalize_akari_record({"id": 18, "text": "x"}, default_score=1.5)["score"] == 1.0
+    assert normalize_akari_record({"id": 19, "text": "x"}, default_score=float("nan"))["score"] == 0.60
+
+
+def test_search_knowledge_sidecar_http_client_side_exclude_post_filtering(tmp_path: Path) -> None:
+    settings = Settings(
+        akari_mem_url="http://127.0.0.1:37801",
+        akari_mem_db_path=str(tmp_path / "missing.db"),
+    )
+    fake_response = MagicMock()
+    fake_response.status_code = 200
+    # Simulate an upstream /deep endpoint that failed to filter excluded projects server-side.
+    fake_response.json.return_value = [
+        {"id": 1, "title": "Leaked 1", "text": "secret body", "project": " Secret-A ", "rerank_score": 4.0},
+        {"id": 2, "title": "Personal", "text": "keep personal", "project": "", "rerank_score": 1.5},
+        {"id": 3, "title": "Leaked 2", "text": "denied body", "project": "DENIED-REPO", "rerank_score": 3.0},
+        {"id": 4, "title": "Career", "text": "keep career", "project": "career", "rerank_score": 0.5},
+        {"id": 5, "title": "Legal", "text": "beyond limit", "project": "legal", "rerank_score": 0.2},
+    ]
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+    fake_client.get.return_value = fake_response
+
+    with patch("hebb.retrieval.federated.httpx.Client", return_value=fake_client):
+        hits = search_knowledge_sidecar(
+            "notes",
+            settings=settings,
+            limit=2,
+            exclude_projects=("secret-a", "denied-repo"),
+            timeout=1.0,
+        )
+
+    assert [h["memory"]["id"] for h in hits] == ["akari:2", "akari:4"]
+    assert all(0.0 <= h["score"] <= 1.0 for h in hits)
+
+
+def test_merge_federated_candidates_boundary_cases() -> None:
+    hebb = [
+        {"score": 0.95, "source": "hebb", "memory": {"content": "h1"}},
+        {"score": 0.85, "source": "hebb", "memory": {"content": "h2"}},
+        {"score": 0.75, "source": "hebb", "memory": {"content": "h3"}},
+    ]
+    kb = [
+        {"score": 0.90, "source": "akari_mem", "memory": {"content": "k1"}},
+        {"score": 0.60, "source": "akari_mem", "memory": {"content": "k2"}},
+        {"score": 0.50, "source": "akari_mem", "memory": {"content": "k3"}},
+    ]
+
+    # 1. per_source_quota=0 -> pure score-descending merge across both pools.
+    no_quota = merge_federated_candidates(hebb, kb, max_total=3, per_source_quota=0)
+    assert [m["memory"]["content"] for m in no_quota] == ["h1", "k1", "h2"]
+
+    # 2. max_total < 2 * per_source_quota -> round 1 picks one from each, round 2 picks higher-scored item.
+    odd_total = merge_federated_candidates(hebb, kb, max_total=3, per_source_quota=2)
+    assert [m["memory"]["content"] for m in odd_total] == ["h1", "k1", "h2"]
+    top_one = merge_federated_candidates(hebb, kb, max_total=1, per_source_quota=2)
+    assert [m["memory"]["content"] for m in top_one] == ["h1"]
+
+    # 3. Cross-source tie-breaking -> equal scores favor Hebb; strictly higher KB score wins.
+    tie_hebb = [{"score": 0.80, "source": "hebb", "memory": {"content": "shared fact"}}]
+    tie_kb = [{"score": 0.80, "source": "akari_mem", "memory": {"content": "shared   fact"}}]
+    tied = merge_federated_candidates(tie_hebb, tie_kb, max_total=4, per_source_quota=2)
+    assert len(tied) == 1
+    assert tied[0]["source"] == "hebb"
+
+    kb_wins_tie = merge_federated_candidates(
+        tie_hebb,
+        [{"score": 0.81, "source": "akari_mem", "memory": {"content": "shared fact"}}],
+        max_total=4,
+        per_source_quota=2,
+    )
+    assert len(kb_wins_tie) == 1
+    assert kb_wins_tie[0]["source"] == "akari_mem"
+
+    # 4. Empty single pool backfill -> surviving pool fills up to max_total.
+    only_kb = merge_federated_candidates([], kb, max_total=3, per_source_quota=2)
+    assert [m["memory"]["content"] for m in only_kb] == ["k1", "k2", "k3"]
+    only_hebb = merge_federated_candidates(hebb, [], max_total=3, per_source_quota=2)
+    assert [m["memory"]["content"] for m in only_hebb] == ["h1", "h2", "h3"]
+    assert merge_federated_candidates([], [], max_total=4, per_source_quota=2) == []
+
+    # 5. Within-pool dedup keeps the highest-scored copy before quota allocation.
+    dup_within_hebb = [
+        {"score": 0.50, "memory": {"content": "duplicate entry"}},
+        {"score": 0.92, "memory": {"content": "Duplicate   Entry"}},
+        {"score": 0.70, "memory": {"content": "second hebb"}},
+    ]
+    dup_within_kb = [
+        {"score": 0.40, "memory": {"content": "kb dup"}},
+        {"score": 0.88, "memory": {"content": "KB   DUP"}},
+    ]
+    deduped = merge_federated_candidates(dup_within_hebb, dup_within_kb, max_total=4, per_source_quota=2)
+    assert len(deduped) == 3
+    assert [m["score"] for m in deduped] == [0.92, 0.88, 0.70]

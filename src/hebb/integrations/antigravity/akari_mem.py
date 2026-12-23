@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 from typing import Any
 
-from hebb.config.loader import load_settings
 from hebb.config.settings import Settings
 from hebb.config.workspace import resolve_workspace
 from hebb.retrieval.federated import (
@@ -33,9 +32,15 @@ def _resolve_adapter_settings() -> tuple[bool, Settings]:
     if cfg_path.is_file():
         try:
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and "akari_mem_enabled" in raw:
-                enabled = bool(raw["akari_mem_enabled"])
-            settings = load_settings(cfg_path)
+            if isinstance(raw, dict):
+                if "akari_mem_enabled" in raw:
+                    enabled = bool(raw["akari_mem_enabled"])
+                values = {k: v for k, v in raw.items() if k in Settings.model_fields and k != "home_dir"}
+                if "engineering_mode" not in values and (
+                    "engineering_project" in values or "engineering_allowlist" in values
+                ):
+                    values["engineering_mode"] = "allowlist"
+                settings = Settings(home_dir=workspace, **values)
         except (OSError, ValueError):
             settings = Settings(home_dir=workspace)
 
