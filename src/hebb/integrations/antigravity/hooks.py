@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import sys
 import time
@@ -24,6 +25,7 @@ from hebb.integrations.antigravity.transcript import (
 )
 from hebb.integrations.claude_code._client import read_hook_input
 from hebb.integrations.claude_code.recall import (
+    _HebbBranchTracker,
     _is_current_session,
     _is_recall_worthy,
     _load_federated_settings,
@@ -112,6 +114,26 @@ def _extract_progressive_excerpt(content: str, query: str = "", max_chars: int =
     return f"{head}\n...\n{snippet}", True
 
 
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """Parse a finite numeric score safely, returning *default* on invalid payloads."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _passes_observer_floor(item: Any) -> bool:
+    """Return True when a candidate dict carries valid finite scores meeting observer floors."""
+    if not isinstance(item, dict):
+        return False
+    score = _safe_float(item.get("score"), default=-1.0)
+    rel = _safe_float(item.get("relevance_score"), default=-1.0)
+    return score >= _OBSERVER_FLOOR_SCORE and rel >= _OBSERVER_FLOOR_RAW
+
+
 def _format_memory_injection(
     results: list[dict[str, Any]],
     *,
@@ -127,6 +149,8 @@ def _format_memory_injection(
             score = float(r.get("score", 0) or 0)
             raw_rel = float(r.get("relevance_score", 0) or 0) if "relevance_score" in r else score
         except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(score) and math.isfinite(raw_rel)):
             continue
         if score < min_score or raw_rel < min_raw:
             continue
@@ -256,7 +280,7 @@ def _run_recall(
     min_raw: float = _MIN_INJECT_RAW,
     cwd: str | None = None,
 ) -> dict[str, Any]:
-    hebb_state: dict[str, Any] = {"down": False, "error": None, "completed": False}
+    tracker = _HebbBranchTracker()
     try:
         kb_enabled, settings = _load_federated_settings()
         budget = _resolve_hook_budget(timeout, settings)
@@ -264,15 +288,13 @@ def _run_recall(
         def _hebb_fetcher() -> list[dict[str, Any]]:
             client = _fast_client(timeout=budget)
             if client is None:
-                hebb_state["down"] = True
+                tracker.mark_down()
                 return []
             try:
                 hits = _fetch_scoped(client, query, conversation_id, partition_ids=partition_ids, cwd=cwd)
-                hebb_state["completed"] = True
-                return hits
+                return tracker.record_success(hits)
             except Exception as exc:
-                hebb_state["down"] = True
-                hebb_state["error"] = str(exc)
+                tracker.mark_down(str(exc))
                 raise
             finally:
                 client.close()
@@ -285,7 +307,7 @@ def _run_recall(
             limit=3 if kb_enabled else 0,
             timeout=budget,
         )
-        hebb_down = bool(hebb_state["down"])
+        _, hebb_down, hebb_timed_out, hebb_error = tracker.finalize(hebb_hits)
         merged = merge_federated_candidates(hebb_hits, kb_hits, max_total=4, per_source_quota=2)
         injection = _format_memory_injection(merged, query=query, min_score=min_score, min_raw=min_raw) if merged else {}
         if injection:
@@ -294,6 +316,15 @@ def _run_recall(
             decision = "skipped_service_down"
         else:
             decision = "skipped_low_score"
+        telemetry: dict[str, Any] = {
+            "hebb_count": len(hebb_hits),
+            "kb_count": len(kb_hits),
+            "hebb_down": hebb_down,
+        }
+        if hebb_timed_out:
+            telemetry["hebb_timed_out"] = True
+        if hebb_error:
+            telemetry["hebb_error"] = hebb_error
         write_audit_event(
             "agy_hook",
             {
@@ -303,9 +334,7 @@ def _run_recall(
                 "partitions": partition_ids,
                 "thresholds": {"min_score": min_score, "min_raw": min_raw},
                 "decision": decision,
-                "hebb_count": len(hebb_hits),
-                "kb_count": len(kb_hits),
-                "hebb_down": hebb_down,
+                **telemetry,
                 "candidates": summarize_hits(merged, limit=5),
             },
         )
@@ -320,7 +349,7 @@ def _run_recall(
                 "query": query[:120],
                 "decision": "error",
                 "error": str(exc),
-                "hebb_down": bool(hebb_state["down"]),
+                "hebb_down": tracker.down,
             },
         )
         return {}
@@ -366,10 +395,14 @@ def _is_current_session_dominant(
         return False
     if not cross_results:
         return True
-    raw_top_score = float(raw_results[0].get("score", 0) or 0)
-    raw_top_rel = float(raw_results[0].get("relevance_score", 0) or 0)
-    cross_top_score = float(cross_results[0].get("score", 0) or 0)
-    cross_top_rel = float(cross_results[0].get("relevance_score", 0) or 0)
+    raw_top = raw_results[0]
+    cross_top = cross_results[0]
+    if not isinstance(raw_top, dict) or not isinstance(cross_top, dict):
+        return False
+    raw_top_score = _safe_float(raw_top.get("score"))
+    raw_top_rel = _safe_float(raw_top.get("relevance_score"))
+    cross_top_score = _safe_float(cross_top.get("score"))
+    cross_top_rel = _safe_float(cross_top.get("relevance_score"))
     return cross_top_score < raw_top_score - 0.15 or (raw_top_rel >= 0.12 and cross_top_rel < 0.05)
 
 
@@ -396,8 +429,7 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
             return {}
 
         search_query = rw.query[:_MAX_QUERY_LEN]
-        raw_holder: list[list[dict[str, Any]]] = []
-        hebb_state: dict[str, Any] = {"down": False, "error": None, "completed": False}
+        tracker = _HebbBranchTracker()
         hebb_cwd = cwd if recall_budget(prompt)[2] else None
         kb_enabled, settings = _load_federated_settings()
         budget = _resolve_hook_budget(11.0, settings)
@@ -405,18 +437,15 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
         def _hebb_fetcher() -> list[dict[str, Any]]:
             client = _fast_client(timeout=budget)
             if client is None:
-                hebb_state["down"] = True
+                tracker.mark_down()
                 return []
             try:
                 raw_hits, cross_hits = _fetch_scoped_pair(
                     client, search_query, conversation_id, _RECALL_PARTITIONS, 8, hebb_cwd
                 )
-                raw_holder.append(raw_hits)
-                hebb_state["completed"] = True
-                return cross_hits
+                return tracker.record_success(cross_hits, raw_hits)
             except Exception as exc:
-                hebb_state["down"] = True
-                hebb_state["error"] = str(exc)
+                tracker.mark_down(str(exc))
                 raise
             finally:
                 client.close()
@@ -429,15 +458,19 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
             limit=3 if kb_enabled else 0,
             timeout=budget,
         )
-        raw_results = raw_holder[0] if raw_holder else []
-        hebb_down = bool(hebb_state["down"])
+        raw_results, hebb_down, hebb_timed_out, hebb_error = tracker.finalize(results)
         federated_meta: dict[str, Any] = {
             "hebb_count": len(results),
             "kb_count": len(akari_results),
             "hebb_down": hebb_down,
         }
+        if hebb_timed_out:
+            federated_meta["hebb_timed_out"] = True
+        if hebb_error:
+            federated_meta["hebb_error"] = hebb_error
 
-        if _is_current_session_dominant(raw_results, results, conversation_id) and not akari_results:
+        is_session_dominant = _is_current_session_dominant(raw_results, results, conversation_id)
+        if is_session_dominant and not akari_results:
             _log_pre(
                 conversation_id,
                 "skipped_current_session_dominant",
@@ -450,17 +483,7 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
             )
             return {}
 
-        floor_pool = (
-            []
-            if _is_current_session_dominant(raw_results, results, conversation_id)
-            else [
-                r
-                for r in results
-                if isinstance(r, dict)
-                and float(r.get("score", 0) or 0) >= _OBSERVER_FLOOR_SCORE
-                and float(r.get("relevance_score", 0) or 0) >= _OBSERVER_FLOOR_RAW
-            ]
-        )
+        floor_pool = [] if is_session_dominant else [r for r in results if _passes_observer_floor(r)]
         if not floor_pool and not akari_results:
             _log_pre(
                 conversation_id,

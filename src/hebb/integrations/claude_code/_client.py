@@ -56,16 +56,21 @@ def resolve_session_id(hook_input: dict[str, Any]) -> str:
     return ""
 
 
-def get_client(timeout: float = 10) -> httpx.Client:
+def get_client(timeout: float = 10, *, auto_start: bool | None = None) -> httpx.Client:
     """Return a synchronous HTTP client pointing at the Hebb Mind REST API.
 
-    For latency-sensitive hooks (``timeout <= 5.0``), checks ``/health`` with a
-    fast probe and raises :class:`httpx.ConnectError` when unreachable instead
-    of blocking up to 15s on service auto-start. For longer-budget hooks
-    (SessionStart / Stop), bounds auto-start wait to fit within ``timeout``.
+    For latency-sensitive hooks (``auto_start=False``, or ``auto_start=None``
+    with ``timeout <= 5.0``), checks ``/health`` with a fast probe and raises
+    :class:`httpx.ConnectError` when unreachable instead of blocking up to 15s
+    on service auto-start. For auto-start-eligible hooks (SessionStart / Stop,
+    or explicit ``auto_start=True``), bounds auto-start wait to fit within
+    ``timeout`` even when a user-configured ``federated_timeout_seconds`` cap
+    shrinks ``timeout`` below 5s.
 
     Args:
         timeout: Per-request HTTP timeout in seconds.
+        auto_start: Explicit override for OS service auto-start eligibility.
+            ``None`` preserves the default ``timeout > 5.0`` heuristic.
 
     Returns:
         Configured synchronous :class:`httpx.Client`.
@@ -75,7 +80,8 @@ def get_client(timeout: float = 10) -> httpx.Client:
             hook's startup budget.
     """
     url = resolve_base_url()
-    if timeout <= _FAST_PROBE_ONLY_MAX_TIMEOUT:
+    should_auto_start = timeout > _FAST_PROBE_ONLY_MAX_TIMEOUT if auto_start is None else auto_start
+    if not should_auto_start:
         probe_timeout = min(_FAST_PROBE_TIMEOUT, max(0.05, float(timeout)))
         if not is_server_running(url, timeout=probe_timeout):
             raise httpx.ConnectError(f"Hebb Mind service unreachable at {url}")
