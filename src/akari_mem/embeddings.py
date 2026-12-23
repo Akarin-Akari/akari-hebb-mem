@@ -17,6 +17,7 @@ import logging
 import os
 import threading
 from abc import ABC, abstractmethod
+from typing import Any
 
 logger = logging.getLogger("akari-mem.embeddings")
 
@@ -496,22 +497,30 @@ class OnnxEmbeddingProvider(EmbeddingProvider):
         self._needs_token_type_ids = "token_type_ids" in input_names
 
         outputs = self._session.get_outputs()
+        if not outputs:
+            raise RuntimeError(f"ONNX model '{onnx_file}' exposes no outputs")
+
+        def _resolve_output_dim(shape: Any) -> int:
+            shape_last = shape[-1] if shape else None
+            if isinstance(shape_last, int) and not isinstance(shape_last, bool) and shape_last > 0:
+                return shape_last
+            return self._dim or 1024
+
         preferred_names = ("sentence_embedding", "pooler_output", "dense_vecs")
         for o in outputs:
             if o.name in preferred_names:
                 self._output_name = o.name
-                shape_last = o.shape[-1] if o.shape else None
-                self._dim = shape_last if isinstance(shape_last, int) else 1024
+                self._dim = _resolve_output_dim(o.shape)
                 break
         if self._output_name is None:
             for o in outputs:
-                if len(o.shape) == 2 and isinstance(o.shape[-1], int) and o.shape[-1] == 1024:
+                if o.shape and len(o.shape) == 2 and isinstance(o.shape[-1], int) and o.shape[-1] == 1024:
                     self._output_name = o.name
                     self._dim = 1024
                     break
         if self._output_name is None:
             self._output_name = outputs[0].name
-            self._dim = int(outputs[0].shape[-1])
+            self._dim = _resolve_output_dim(outputs[0].shape)
 
         actual = self._session.get_providers()
         logger.info(
