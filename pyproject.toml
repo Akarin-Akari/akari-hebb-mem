@@ -1,11 +1,11 @@
 [project]
-name = "hebb-mind"
+name = "akari-hebb-mem"
 # Bumped MANUALLY on release (release-please automation removed). Keep in sync
 # with src/hebb/__init__.py, .release-please-manifest.json, and
 # .claude-plugin/plugin.json. publish.yml ships to PyPI when this version
 # changes on main.
 version = "0.3.0"
-description = "Hebb Mind — neuroscience-inspired long-term memory framework for AI agents (neurons that fire together, wire together)"
+description = "Akari Hebb Mem — Hebb Mind fork with Akari-Mem sidecar knowledge service"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
@@ -45,6 +45,11 @@ dependencies = [
     # Repairs malformed LLM JSON (doubled braces, truncation, trailing commas).
     # Pure-Python, MIT, no mandatory transitive deps.
     "json-repair>=0.30.0",
+    # Vendored akari-mem knowledge sidecar dependencies.
+    "chromadb>=1,<2",
+    "jieba>=0.42.1",
+    "onnxruntime",
+    "tokenizers",
 ]
 
 [project.optional-dependencies]
@@ -64,8 +69,12 @@ dev = [
 ]
 
 [project.scripts]
+ahm = "hebb.cli.main:main"
 hebb = "hebb.cli.main:main"
 hebb-mcp = "hebb.mcp.server:main"
+ahm-hebb-mcp = "hebb.mcp.server:main"
+ahm-kb-mcp = "akari_mem.server:main"
+ahm-kb-daemon = "akari_mem.api_server:main"
 
 [project.urls]
 Homepage = "https://github.com/afx-team/hebb-mind"
