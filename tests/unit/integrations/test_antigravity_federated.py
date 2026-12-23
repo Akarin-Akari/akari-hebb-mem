@@ -12,7 +12,12 @@ from hebb.integrations.antigravity.hooks import (
     _merge_federated_candidates,
     _run_observed_recall,
 )
-from hebb.integrations.antigravity.observer import JudgeDecision, RewriteDecision, infer_memory_domain, is_domain_compatible
+from hebb.integrations.antigravity.observer import (
+    JudgeDecision,
+    RewriteDecision,
+    infer_memory_domain,
+    is_domain_compatible,
+)
 
 
 def _build_temp_akari_db(db_path: Path) -> None:
@@ -73,34 +78,39 @@ def test_akari_record_domain_inference_and_isolation() -> None:
     assert is_domain_compatible("tech_eng", job_rec["memory"]) is False
 
 
-def test_akari_vector_hybrid_reuses_hebb_embed(tmp_path: Path, monkeypatch) -> None:
+def test_akari_direct_deep_sidecar_without_npz_cache(tmp_path: Path, monkeypatch) -> None:
     db_file = tmp_path / "akari-mem.db"
     _build_temp_akari_db(db_file)
     monkeypatch.setenv("HEBB_HOME", str(tmp_path))
     monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "1")
-    monkeypatch.setenv("AKARI_MEM_URL", "http://127.0.0.1:59999")
+    monkeypatch.setenv("AKARI_MEM_URL", "http://127.0.0.1:37801")
     monkeypatch.setenv("AKARI_MEM_DB_PATH", str(db_file))
 
-    def _fake_embed(hebb_url: str, texts: list[str], timeout: float):
-        import numpy as np
+    fake_response = MagicMock()
+    fake_response.status_code = 200
+    fake_response.json.return_value = [
+        {
+            "id": 1,
+            "title": "Hebb 检索优化方案",
+            "text": "去掉相对归一化改为对数融合公式",
+            "tags": "hebb,rerank",
+            "project": "claude-code-tools",
+            "rerank_score": 0.96,
+        }
+    ]
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+    fake_client.get.return_value = fake_response
 
-        vecs = []
-        for t in texts:
-            if "同义语义" in t or "对数融合" in t:
-                vecs.append([1.0, 0.0, 0.0, 0.0])
-            elif "裁决" in t:
-                vecs.append([0.0, 1.0, 0.0, 0.0])
-            else:
-                vecs.append([0.0, 0.0, 1.0, 0.0])
-        return np.asarray(vecs, dtype=np.float32)
-
-    with patch("hebb.integrations.antigravity.akari_mem._fetch_hebb_embeddings", side_effect=_fake_embed):
+    with patch("hebb.retrieval.federated.httpx.Client", return_value=fake_client):
         results = search_akari_mem("纯同义语义查询不命中关键字", limit=2, hebb_url="http://127.0.0.1:8321")
 
-    assert len(results) >= 1
+    assert len(results) == 1
     assert results[0]["memory"]["id"] == "akari:1"
-    assert results[0]["score"] >= 0.99
-    assert (tmp_path / "akari_vec_cache.npz").is_file()
+    assert results[0]["score"] == 0.96
+    assert results[0]["source"] == "akari_mem"
+    assert not list(tmp_path.rglob("*.npz"))
 
 
 def test_akari_search_http_fallback_to_sqlite(tmp_path: Path, monkeypatch) -> None:
@@ -116,6 +126,7 @@ def test_akari_search_http_fallback_to_sqlite(tmp_path: Path, monkeypatch) -> No
     assert results[0]["memory"]["partition_id"] == "akari_mem"
     assert results[0]["memory"]["project"] == "claude-code-tools"
     assert results[0]["memory"]["tags"] == ["hebb", "rerank"]
+    assert not list(tmp_path.rglob("*.npz"))
 
 
 def test_merge_federated_candidates_dedup_and_quota() -> None:

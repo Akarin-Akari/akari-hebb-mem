@@ -70,6 +70,14 @@ class Settings(BaseModel):
         default=None,
         description="Optional path override for the akari_mem SQLite database",
     )
+    excluded_knowledge_projects: list[str] = Field(
+        default_factory=list,
+        description="Knowledge-base project labels explicitly excluded from federated recall",
+    )
+    federated_timeout_seconds: float = Field(
+        default=2.5,
+        description="Shared deadline in seconds for concurrent Hebb and sidecar federated recall",
+    )
     embedding_api_key: str | None = Field(
         default=None, description="API key for cloud embedding (falls back to llm_api_key)"
     )
