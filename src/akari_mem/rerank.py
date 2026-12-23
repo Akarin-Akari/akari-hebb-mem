@@ -8,53 +8,71 @@ Supports 6 modes:
 1. AUTO      — prefers PyTorch MPS/CUDA (BAAI/bge-reranker-v2-m3 FP16) if torch is installed,
                else unquantized FP32/FP16 ONNX on Apple Silicon AMX (8 threads)
 2. LOCAL     — cross-encoder via sentence-transformers (PyTorch MPS/CUDA/CPU)
-3. ONNX      — custom onnxruntime cross-encoder (supports full FP32/FP16 on Apple M6 AMX or CUDA)
+3. ONNX      — custom onnxruntime cross-encoder (supports full FP32/FP16 on Apple AMX or CUDA)
 4. FASTEMBED — cross-encoder via FastEmbed ONNX
 5. API       — Jina/Cohere rerank API
 6. NONE      — disabled, pass-through
 """
-import os
+
+from __future__ import annotations
+
 import json
 import logging
+import os
 import threading
 from abc import ABC, abstractmethod
-from typing import List, Dict, Any, Optional
+from typing import Any
 
 logger = logging.getLogger("akari-mem.rerank")
+
+
+def _default_hf_cache_dir() -> str:
+    """Resolve default model cache directory from env or standard HuggingFace cache."""
+    for env_key in ("AKARI_MODEL_CACHE", "HF_HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        return os.path.join(xdg_cache, "huggingface", "hub")
+    return os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
 
 
 def _has_torch_st() -> bool:
     """Return True if both torch and sentence_transformers are importable."""
     try:
-        import torch  # noqa: F401
         import sentence_transformers  # noqa: F401
+        import torch  # noqa: F401
+
         return True
     except ImportError:
         return False
 
 
-def _resolve_hf_snapshot(model_name: str, cache_dir: Optional[str]) -> str:
+def _resolve_hf_snapshot(model_name: str, cache_dir: str | None) -> str:
     """Resolve a HuggingFace Hub cache directory (`models--ORG--NAME/snapshots/<hash>`) to local path."""
     if not cache_dir:
         return model_name
     if os.path.isdir(model_name):
         return model_name
     repo_dir = "models--" + model_name.replace("/", "--")
-    snap_root = os.path.join(cache_dir, repo_dir, "snapshots")
-    if os.path.isdir(snap_root):
-        snaps = sorted(
-            d for d in os.listdir(snap_root)
-            if os.path.isdir(os.path.join(snap_root, d))
-        )
-        for d in reversed(snaps):
-            cand = os.path.join(snap_root, d)
-            if os.path.exists(os.path.join(cand, "config.json")) and (
-                os.path.exists(os.path.join(cand, "pytorch_model.bin"))
-                or os.path.exists(os.path.join(cand, "model.safetensors"))
-            ):
-                return cand
-        if snaps:
-            return os.path.join(snap_root, snaps[0])
+    for snap_root in (
+        os.path.join(cache_dir, repo_dir, "snapshots"),
+        os.path.join(cache_dir, "hub", repo_dir, "snapshots"),
+    ):
+        if os.path.isdir(snap_root):
+            snaps = sorted(
+                d for d in os.listdir(snap_root) if os.path.isdir(os.path.join(snap_root, d))
+            )
+            for d in reversed(snaps):
+                cand = os.path.join(snap_root, d)
+                if os.path.exists(os.path.join(cand, "config.json")) and (
+                    os.path.exists(os.path.join(cand, "pytorch_model.bin"))
+                    or os.path.exists(os.path.join(cand, "model.safetensors"))
+                ):
+                    return cand
+            if snaps:
+                return os.path.join(snap_root, snaps[0])
     return model_name
 
 
@@ -63,11 +81,9 @@ class Reranker(ABC):
 
     @abstractmethod
     def rerank(
-        self, query: str, documents: List[Dict[str, Any]], top_k: int = 5
-    ) -> List[Dict[str, Any]]:
-        """
-        Re-score and re-order documents by relevance to query.
-        """
+        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
+    ) -> list[dict[str, Any]]:
+        """Re-score and re-order documents by relevance to query."""
         ...
 
     @property
@@ -87,16 +103,13 @@ class LocalReranker(Reranker):
     def __init__(
         self,
         model_name: str = "BAAI/bge-reranker-v2-m3",
-        cache_dir: Optional[str] = None,
-        device: Optional[str] = None,
+        cache_dir: str | None = None,
+        device: str | None = None,
         max_length: int = 512,
         batch_size: int = 32,
     ):
         self._model_name = model_name
-        self._cache_dir = cache_dir or os.environ.get(
-            "AKARI_MODEL_CACHE",
-            "/Users/akari/Developer/AI-Tools-Windows-20261103/models",
-        )
+        self._cache_dir = cache_dir or _default_hf_cache_dir()
         self._device = device  # None or "auto" = auto-detect
         self._max_length = int(max_length)
         self._batch_size = int(batch_size)
@@ -130,6 +143,7 @@ class LocalReranker(Reranker):
         """Pick optimal dtype: MPS -> FP16, CUDA -> BF16/FP16, CPU -> FP32."""
         try:
             import torch
+
             if device == "mps":
                 return torch.float16
             if device == "cuda":
@@ -161,6 +175,7 @@ class LocalReranker(Reranker):
                 )
             try:
                 import torch
+
                 torch.set_num_threads(8)
             except Exception:
                 pass
@@ -185,17 +200,14 @@ class LocalReranker(Reranker):
             )
 
     def rerank(
-        self, query: str, documents: List[Dict[str, Any]], top_k: int = 5
-    ) -> List[Dict[str, Any]]:
+        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
+    ) -> list[dict[str, Any]]:
         self._load()
 
         if not documents:
             return []
 
-        pairs = [
-            (query, f"{doc['title']}\n{doc['text']}")
-            for doc in documents
-        ]
+        pairs = [(query, f"{doc['title']}\n{doc['text']}") for doc in documents]
 
         with self._lock:
             scores = self._model.predict(
@@ -219,6 +231,7 @@ class LocalReranker(Reranker):
 
     def unload(self) -> None:
         import gc
+
         with self._lock:
             if self._model is None:
                 return
@@ -227,6 +240,7 @@ class LocalReranker(Reranker):
         gc.collect()
         try:
             import torch
+
             if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
                 torch.mps.empty_cache()
             elif torch.cuda.is_available():
@@ -236,9 +250,7 @@ class LocalReranker(Reranker):
 
 
 class APIReranker(Reranker):
-    """
-    Online reranker via Jina/Cohere-compatible API.
-    """
+    """Online reranker via Jina/Cohere-compatible API."""
 
     def __init__(
         self,
@@ -251,18 +263,20 @@ class APIReranker(Reranker):
         self._model_name = model_name
 
     def rerank(
-        self, query: str, documents: List[Dict[str, Any]], top_k: int = 5
-    ) -> List[Dict[str, Any]]:
+        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
+    ) -> list[dict[str, Any]]:
         import urllib.request
 
         doc_texts = [f"{d['title']}\n{d['text']}" for d in documents]
 
-        payload = json.dumps({
-            "model": self._model_name,
-            "query": query,
-            "documents": doc_texts,
-            "top_n": top_k,
-        }).encode("utf-8")
+        payload = json.dumps(
+            {
+                "model": self._model_name,
+                "query": query,
+                "documents": doc_texts,
+                "top_n": top_k,
+            }
+        ).encode("utf-8")
 
         req = urllib.request.Request(
             self._api_url,
@@ -290,21 +304,16 @@ class APIReranker(Reranker):
 
 
 class FastEmbedReranker(Reranker):
-    """
-    Lightweight ONNX-based cross-encoder reranker via FastEmbed (by Qdrant).
-    """
+    """Lightweight ONNX-based cross-encoder reranker via FastEmbed (by Qdrant)."""
 
     def __init__(
         self,
         model_name: str = "jinaai/jina-reranker-v2-base-multilingual",
-        cache_dir: Optional[str] = None,
+        cache_dir: str | None = None,
         device: str = "cpu",
     ):
         self._model_name = model_name
-        self._cache_dir = cache_dir or os.environ.get(
-            "AKARI_MODEL_CACHE",
-            "/Users/akari/Developer/AI-Tools-Windows-20261103/models/fastembed",
-        )
+        self._cache_dir = cache_dir or _default_hf_cache_dir()
         self._device = (device or "cpu").lower()
         self._model = None
 
@@ -318,24 +327,20 @@ class FastEmbedReranker(Reranker):
             try:
                 from fastembed.rerank.cross_encoder import TextCrossEncoder
             except ImportError:
-                raise RuntimeError(
-                    "fastembed not installed. "
-                    "Run: pip install fastembed"
-                )
+                raise RuntimeError("fastembed not installed. Run: pip install fastembed")
             self._model = TextCrossEncoder(
                 model_name=self._model_name,
                 cache_dir=self._cache_dir,
                 cuda=use_cuda,
             )
             import gc as _gc
+
             _gc.collect()
-            logger.info(
-                f"FastEmbed reranker loaded (device={'cuda' if use_cuda else 'cpu'})."
-            )
+            logger.info(f"FastEmbed reranker loaded (device={'cuda' if use_cuda else 'cpu'}).")
 
     def rerank(
-        self, query: str, documents: List[Dict[str, Any]], top_k: int = 5
-    ) -> List[Dict[str, Any]]:
+        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
+    ) -> list[dict[str, Any]]:
         self._load()
 
         if not documents:
@@ -359,6 +364,7 @@ class FastEmbedReranker(Reranker):
 
     def unload(self) -> None:
         import gc
+
         if self._model is None:
             return
         logger.info(f"Unloading FastEmbed reranker ({self._model_name})...")
@@ -368,19 +374,19 @@ class FastEmbedReranker(Reranker):
 
 class OnnxReranker(Reranker):
     """
-    Custom ONNX cross-encoder reranker with Apple Silicon M6 AMX (FP32/FP16)
+    Custom ONNX cross-encoder reranker with Apple Silicon AMX (FP32/FP16)
     and NVIDIA CUDA support.
 
     On Apple Silicon (M-series), setting `prefer_int8=False, prefer_fp32=True`
-    loads the unquantized 1.0 GB `model.onnx` (FP32) or 531 MB `model_fp16.onnx`
-    instead of the x86 AVX-512 VNNI `model_int8.onnx` (267 MB), restoring full
-    cross-encoder precision while running across 8 M6 CPU/AMX threads.
+    loads the unquantized `model.onnx` (FP32) or `model_fp16.onnx`
+    instead of the x86 AVX-512 VNNI `model_int8.onnx`, restoring full
+    cross-encoder precision while running across 8 CPU/AMX threads.
     """
 
     def __init__(
         self,
         model_name: str = "jinaai/jina-reranker-v2-base-multilingual",
-        cache_dir: Optional[str] = None,
+        cache_dir: str | None = None,
         device: str = "cpu",
         max_length: int = 512,
         gpu_mem_limit_gb: float = 1.5,
@@ -389,10 +395,7 @@ class OnnxReranker(Reranker):
         cpu_threads: int = 8,
     ):
         self._model_name = model_name
-        self._cache_dir = cache_dir or os.environ.get(
-            "AKARI_MODEL_CACHE",
-            "/Users/akari/Developer/AI-Tools-Windows-20261103/models/fastembed",
-        )
+        self._cache_dir = cache_dir or _default_hf_cache_dir()
         self._device = (device or "cpu").lower()
         self._max_length = int(max_length)
         self._gpu_mem_limit_bytes = int(gpu_mem_limit_gb * 1024 * 1024 * 1024)
@@ -401,13 +404,13 @@ class OnnxReranker(Reranker):
         self._cpu_threads = int(cpu_threads)
         self._session = None
         self._tokenizer = None
-        self._output_name: Optional[str] = None
+        self._output_name: str | None = None
         self._needs_token_type_ids: bool = False
-        self._variant: Optional[str] = None
+        self._variant: str | None = None
 
     def _find_artifacts(self):
         """
-        Locate ONNX + tokenizer in fastembed's HuggingFace-style cache.
+        Locate ONNX + tokenizer in fastembed / HuggingFace-style cache.
 
         Variant precedence:
         - prefer_int8=True (legacy x86 AVX-512 mode): int8 > fp16 > fp32
@@ -417,13 +420,15 @@ class OnnxReranker(Reranker):
         repo_dir = "models--" + self._model_name.replace("/", "--")
         snap_root = os.path.join(self._cache_dir, repo_dir, "snapshots")
         if not os.path.isdir(snap_root):
-            raise FileNotFoundError(
-                f"Reranker cache not found: {snap_root}. "
-                f"Set rerank.cache_dir in config.json."
-            )
+            hub_snap_root = os.path.join(self._cache_dir, "hub", repo_dir, "snapshots")
+            if os.path.isdir(hub_snap_root):
+                snap_root = hub_snap_root
+            else:
+                raise FileNotFoundError(
+                    f"Reranker cache not found: {snap_root}. Set rerank.cache_dir in config.json."
+                )
         snaps = sorted(
-            d for d in os.listdir(snap_root)
-            if os.path.isdir(os.path.join(snap_root, d))
+            d for d in os.listdir(snap_root) if os.path.isdir(os.path.join(snap_root, d))
         )
         if not snaps:
             raise FileNotFoundError(f"No snapshots under {snap_root}")
@@ -477,10 +482,8 @@ class OnnxReranker(Reranker):
         def _tr(msg: str) -> None:
             try:
                 import time as _t
-                _p = os.path.join(
-                    os.path.dirname(os.path.abspath(__file__)),
-                    "data", "warmup.log",
-                )
+
+                _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "warmup.log")
                 with open(_p, "a", encoding="utf-8") as _f:
                     _f.write(f"[{_t.strftime('%H:%M:%S')}] [onnx-rerank-load] {msg}\n")
                     _f.flush()
@@ -490,31 +493,35 @@ class OnnxReranker(Reranker):
         _tr(f"start (model={self._model_name}, device={self._device})")
 
         import onnxruntime as ort
+
         ort.set_default_logger_severity(3)
 
         onnx_file, tok_file = self._find_artifacts()
         _tr(f"artifacts onnx={onnx_file} (variant={self._variant})")
 
         from tokenizers import Tokenizer as _FastTok
+
         self._tokenizer = _FastTok.from_file(tok_file)
         self._tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
         self._tokenizer.enable_truncation(max_length=self._max_length)
         _tr("tokenizer ready")
 
-        providers = []
+        providers: list = []
         avail_providers = set(ort.get_available_providers())
         if self._device == "cuda" and "CUDAExecutionProvider" in avail_providers:
-            providers.append((
-                "CUDAExecutionProvider",
-                {
-                    "device_id": 0,
-                    "arena_extend_strategy": "kSameAsRequested",
-                    "cudnn_conv_algo_search": "HEURISTIC",
-                    "cudnn_conv_use_max_workspace": "0",
-                    "do_copy_in_default_stream": True,
-                    "gpu_mem_limit": str(self._gpu_mem_limit_bytes),
-                },
-            ))
+            providers.append(
+                (
+                    "CUDAExecutionProvider",
+                    {
+                        "device_id": 0,
+                        "arena_extend_strategy": "kSameAsRequested",
+                        "cudnn_conv_algo_search": "HEURISTIC",
+                        "cudnn_conv_use_max_workspace": "0",
+                        "do_copy_in_default_stream": True,
+                        "gpu_mem_limit": str(self._gpu_mem_limit_bytes),
+                    },
+                )
+            )
         providers.append("CPUExecutionProvider")
 
         sess_options = ort.SessionOptions()
@@ -540,9 +547,7 @@ class OnnxReranker(Reranker):
             except Exception:
                 _saved_fd2 = None
             _tr("InferenceSession start")
-            self._session = ort.InferenceSession(
-                onnx_file, sess_options=sess_options, providers=providers
-            )
+            self._session = ort.InferenceSession(onnx_file, sess_options=sess_options, providers=providers)
             _tr("InferenceSession done")
         finally:
             if _saved_fd2 is not None:
@@ -568,12 +573,14 @@ class OnnxReranker(Reranker):
         )
 
         import gc as _gc
+
         _gc.collect()
 
     def rerank(
-        self, query: str, documents: List[Dict[str, Any]], top_k: int = 5
-    ) -> List[Dict[str, Any]]:
+        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
+    ) -> list[dict[str, Any]]:
         import numpy as np
+
         self._load()
 
         if not documents:
@@ -620,6 +627,7 @@ class OnnxReranker(Reranker):
 
     def unload(self) -> None:
         import gc
+
         if self._session is None:
             return
         logger.info(f"Unloading OnnxReranker ({self._model_name})...")
@@ -634,8 +642,8 @@ class NoReranker(Reranker):
     """Pass-through: no reranking, return as-is."""
 
     def rerank(
-        self, query: str, documents: List[Dict[str, Any]], top_k: int = 5
-    ) -> List[Dict[str, Any]]:
+        self, query: str, documents: list[dict[str, Any]], top_k: int = 5
+    ) -> list[dict[str, Any]]:
         return documents[:top_k]
 
     @property
@@ -651,7 +659,7 @@ def create_reranker(config: dict) -> Reranker:
     - If PyTorch (`torch` + `sentence-transformers`) is installed in the venv,
       loads `LocalReranker` (`BAAI/bge-reranker-v2-m3` on Apple Metal `mps` in FP16).
     - Otherwise seamlessly falls back to `OnnxReranker` (`jinaai/jina-reranker-v2-base-multilingual`
-      in full-precision `FP32` / `FP16` across 8 Apple M6 AMX threads).
+      in full-precision `FP32` / `FP16` across 8 AMX threads).
     """
     mode = str(config.get("mode", "none")).lower()
 
@@ -666,12 +674,11 @@ def create_reranker(config: dict) -> Reranker:
                 batch_size=int(config.get("batch_size", 32)),
             )
         onnx_model = config.get("onnx_model", "jinaai/jina-reranker-v2-base-multilingual")
-        onnx_cache = config.get(
-            "cache_dir",
-            "/Users/akari/Developer/AI-Tools-Windows-20261103/models/fastembed",
-        )
+        # Delegate None to OnnxReranker.__init__ so cache_dir resolution matches mode="onnx"
+        # while preserving any explicit config["cache_dir"] untouched.
+        onnx_cache = config.get("cache_dir")
         logger.info(
-            "PyTorch not found in venv; using Apple M6 AMX full-precision OnnxReranker "
+            "PyTorch not found in venv; using AMX full-precision OnnxReranker "
             f"(model={onnx_model}, prefer_fp32={config.get('prefer_fp32', True)}, "
             f"cpu_threads={config.get('cpu_threads', 8)})"
         )

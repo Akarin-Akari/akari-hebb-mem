@@ -1,55 +1,149 @@
-# -*- coding: utf-8 -*-
-"""
-Load .env file and resolve config paths from environment variables.
+"""Load .env file and resolve config paths from environment variables.
 
 Priority: ENV vars > .env file > config.json > defaults
 """
+
+from __future__ import annotations
+
+import copy
+import json
 import os
+import shutil
+from pathlib import Path
+from typing import Any
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 
+DEFAULT_DAEMON_HOST = "127.0.0.1"
+DEFAULT_DAEMON_PORT = 37801
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
+DEFAULT_RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 
-def load_dotenv():
-    """Parse .env file (key=value) and set as env vars (won't overwrite existing)."""
-    env_path = os.path.join(_PROJECT_ROOT, ".env")
-    if not os.path.exists(env_path):
+
+def get_kb_home() -> Path:
+    """Resolve the akari-mem knowledge-base home directory.
+
+    If ``AKARI_MEM_HOME`` is set, use it directly.
+    Otherwise use ``<AHM_HOME>/knowledge`` where ``AHM_HOME`` defaults to
+    ``~/.akari-hebb-mem``.
+    """
+    akari_home = os.environ.get("AKARI_MEM_HOME", "").strip()
+    if akari_home:
+        return Path(akari_home).expanduser()
+    ahm_home = os.environ.get("AHM_HOME", "").strip()
+    base = Path(ahm_home).expanduser() if ahm_home else Path.home() / ".akari-hebb-mem"
+    return base / "knowledge"
+
+
+def _load_env_file(env_path: Path) -> None:
+    if not env_path.is_file():
         return
-    with open(env_path, "r", encoding="utf-8") as f:
+    with env_path.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "=" not in line:
+            if not line or line.startswith("#") or "=" not in line:
                 continue
             key, _, value = line.partition("=")
             key, value = key.strip(), value.strip()
-            # Only set if not already defined (real env vars take priority)
-            os.environ.setdefault(key, value)
+            if key:
+                # Only set if not already defined (real env vars take priority)
+                os.environ.setdefault(key, value)
 
 
-def resolve_config(user_cfg: dict) -> dict:
-    """Merge env vars into config, filling in path-related fields."""
-    # Data directory
-    data_dir = os.environ.get("AKARI_MEM_DATA_DIR", user_cfg.get("data_dir", ""))
-    if not data_dir:
-        data_dir = os.path.join(_PROJECT_ROOT, "data")
+def load_dotenv(env_path: str | Path | None = None) -> None:
+    """Parse .env file (key=value) and set as env vars (won't overwrite existing)."""
+    if env_path is not None:
+        _load_env_file(Path(env_path))
+        return
+
+    # Load from resolved kb_home first, then package root fallback
+    _load_env_file(get_kb_home() / ".env")
+    pkg_env = Path(_PROJECT_ROOT) / ".env"
+    if pkg_env != get_kb_home() / ".env":
+        _load_env_file(pkg_env)
+
+
+def _load_user_config_file() -> dict[str, Any]:
+    """Load config.json from the resolved knowledge-base home if present."""
+    kb_config = get_kb_home() / "config.json"
+    if kb_config.is_file():
+        with kb_config.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def resolve_config(user_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Merge env vars and defaults into user config without overriding explicit choices.
+
+    Args:
+        user_cfg: Optional raw config dictionary. When ``None``, loads
+            ``<kb_home>/config.json`` if it exists.
+
+    Returns:
+        A new resolved configuration dictionary.
+    """
+    kb_home = get_kb_home()
+    cfg: dict[str, Any] = copy.deepcopy(user_cfg) if user_cfg is not None else _load_user_config_file()
+
+    # Data directory: env override > user config > <kb_home>/data
+    env_data_dir = os.environ.get("AKARI_MEM_DATA_DIR", "").strip()
+    if env_data_dir:
+        data_dir = env_data_dir
+    else:
+        raw_data_dir = str(cfg.get("data_dir", "") or "").strip()
+        if raw_data_dir:
+            data_dir = raw_data_dir
+        else:
+            data_dir = str(kb_home / "data")
     if not os.path.isabs(data_dir):
-        data_dir = os.path.join(_PROJECT_ROOT, data_dir)
-    user_cfg["data_dir"] = data_dir
+        data_dir = str(kb_home / data_dir)
+    cfg["data_dir"] = data_dir
 
-    # Model cache directory (embedding / rerank)
-    cache_dir = os.environ.get("HF_HOME", "")
+    # Daemon settings: preserve user-specified host/port, default port to 37801
+    raw_daemon = cfg.get("daemon")
+    daemon: dict[str, Any] = dict(raw_daemon) if isinstance(raw_daemon, dict) else {}
+    daemon.setdefault("host", DEFAULT_DAEMON_HOST)
+    if "port" not in daemon or daemon["port"] is None:
+        env_port = os.environ.get("AKARI_MEM_PORT", "").strip()
+        daemon["port"] = int(env_port) if env_port else DEFAULT_DAEMON_PORT
+    else:
+        daemon["port"] = int(daemon["port"])
+    cfg["daemon"] = daemon
+
+    # Embedding defaults: only fill when not explicitly specified by user config
+    raw_emb = cfg.get("embedding")
+    emb: dict[str, Any] = dict(raw_emb) if isinstance(raw_emb, dict) else {}
+    if not emb:
+        emb = {"mode": "auto", "model": DEFAULT_EMBEDDING_MODEL}
+    else:
+        emb.setdefault("mode", "auto")
+        if str(emb.get("mode", "")).lower() in ("auto", "local", "onnx") and "model" not in emb:
+            emb["model"] = DEFAULT_EMBEDDING_MODEL
+
+    # Rerank defaults: only fill when not explicitly specified by user config
+    raw_rnk = cfg.get("rerank")
+    rnk: dict[str, Any] = dict(raw_rnk) if isinstance(raw_rnk, dict) else {}
+    if not rnk:
+        rnk = {"mode": "auto", "model": DEFAULT_RERANK_MODEL}
+    else:
+        rnk.setdefault("mode", "auto")
+        if str(rnk.get("mode", "")).lower() in ("auto", "local") and "model" not in rnk:
+            rnk["model"] = DEFAULT_RERANK_MODEL
+
+    # Model cache directory (AKARI_MODEL_CACHE takes priority over HF_HOME; never overrides explicit cache_dir)
+    cache_dir = os.environ.get("AKARI_MODEL_CACHE", "").strip() or os.environ.get("HF_HOME", "").strip()
     if cache_dir:
-        emb = user_cfg.get("embedding", {})
         if "cache_dir" not in emb:
             emb["cache_dir"] = cache_dir
-            user_cfg["embedding"] = emb
-        rnk = user_cfg.get("rerank", {})
         if "cache_dir" not in rnk:
             rnk["cache_dir"] = cache_dir
-            user_cfg["rerank"] = rnk
 
-    return user_cfg
+    cfg["embedding"] = emb
+    cfg["rerank"] = rnk
+    cfg.setdefault("log_level", "INFO")
+    return cfg
 
 
 def _init_from_example(filename: str) -> bool:
@@ -57,15 +151,14 @@ def _init_from_example(filename: str) -> bool:
     target = os.path.join(_PROJECT_ROOT, filename)
     example = os.path.join(_PROJECT_ROOT, f"{filename}.example")
     if not os.path.exists(target) and os.path.exists(example):
-        import shutil
         shutil.copy2(example, target)
         print(f"[akari-mem] Initialized '{filename}' from '{filename}.example' (please review it)")
         return True
     return False
 
 
-def setup():
-    """One-call init: load .env, setup extra lib path."""
+def setup() -> None:
+    """One-call init: copy example templates if present, load .env, setup extra lib path."""
     import sys
 
     # Auto-initialize config files from .example templates on first run

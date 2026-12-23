@@ -4,9 +4,9 @@ Migrate memories from claude-mem into akari-mem-mcp.
 Reads all observations from ~/.claude-mem/claude-mem.db
 and imports them into the new store with proper deduplication.
 """
-import sqlite3
-import os
 import logging
+import os
+import sqlite3
 
 logger = logging.getLogger("akari-mem.migrate")
 
@@ -75,14 +75,15 @@ if __name__ == "__main__":
     if _src_root not in sys.path:
         sys.path.insert(0, _src_root)
 
-    from akari_mem.store import MemoryStore
-    from akari_mem.embeddings import create_provider
     import json
+
+    from akari_mem.embeddings import create_provider
+    from akari_mem.store import MemoryStore
 
     config_path = os.path.join(os.path.dirname(__file__), "config.json")
     config = {}
     if os.path.exists(config_path):
-        with open(config_path, "r", encoding="utf-8") as f:
+        with open(config_path, encoding="utf-8") as f:
             config = json.load(f)
 
     provider = create_provider(config.get("embedding", {}))

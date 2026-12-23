@@ -1,53 +1,67 @@
-# -*- coding: utf-8 -*-
 """
 akari-mem SessionStart hook for Claude Code.
 
 Called by Claude Code's SessionStart hook to auto-inject recent memories.
-Outputs to stderr which Claude Code reads.
-
-Setup: Add to hooks.json SessionStart array.
+Reads SQLite directly in read-only mode (mode=ro, uri=True) with zero daemon
+spawn and zero model loading. Outputs to stderr which Claude Code reads.
 """
-import sys, os, json
 
-# Setup paths via env_loader
+from __future__ import annotations
+
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+# Ensure package parent directory (`src/`) is importable when invoked as a script
 _project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _src_root = os.path.dirname(_project_root)
 if _src_root not in sys.path:
     sys.path.insert(0, _src_root)
-from akari_mem.env_loader import setup, resolve_config
-setup()
 
-try:
-    from akari_mem.store import MemoryStore
-    from akari_mem.embeddings import create_provider
+from akari_mem.env_loader import resolve_config, setup  # noqa: E402
 
-    # Load config
-    config_path = os.path.join(_project_root, "config.json")
-    defaults = {"data_dir": os.path.join(_project_root, "data"), "embedding": {"mode": "default"}}
-    if os.path.exists(config_path):
-        with open(config_path, "r", encoding="utf-8") as f:
-            defaults.update(json.load(f))
-    config = resolve_config(defaults)
 
-    provider = create_provider(config.get("embedding", {}))
-    store = MemoryStore(data_dir=config["data_dir"], embedding_provider=provider)
+def load_recent_memories(limit: int = 10, db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Read the most recent memories directly from SQLite in strict read-only mode."""
+    target = Path(db_path) if db_path is not None else Path(resolve_config()["data_dir"]) / "akari-mem.db"
+    if not target.is_file():
+        return []
+    uri = f"{target.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT id, title, tags, project, created_at FROM memories ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
-    # Get recent memories (last 10)
-    recent = store.list_recent(10)
 
-    if recent:
-        lines = []
-        lines.append("[akari-mem] Auto-loaded recent memories:")
-        lines.append("")
-        for m in recent:
-            tags = m.get("tags", "") or ""
-            lines.append(f"  #{m['id']} {m['title'][:60]}  [{tags[:30]}]")
-        lines.append("")
-        lines.append(f"[akari-mem] Total: {len(recent)} recent | Use search_memory for semantic search")
-        lines.append("")
+def main(limit: int = 10) -> int:
+    """Entry point for the SessionStart hook. Prints recent memories to stderr."""
+    setup()
+    try:
+        recent = load_recent_memories(limit=limit)
+        if recent:
+            lines = [
+                "[akari-mem] Auto-loaded recent memories:",
+                "",
+            ]
+            for m in recent:
+                tags = (m.get("tags") or "")[:30]
+                title = (m.get("title") or "")[:60]
+                lines.append(f"  #{m['id']} {title}  [{tags}]")
+            lines.append("")
+            lines.append(f"[akari-mem] Total: {len(recent)} recent | Use search_memory for semantic search")
+            lines.append("")
+            for line in lines:
+                print(line, file=sys.stderr)
+    except Exception as e:
+        print(f"[akari-mem] Hook error: {e}", file=sys.stderr)
+    return 0
 
-        for line in lines:
-            print(line, file=sys.stderr)
 
-except Exception as e:
-    print(f"[akari-mem] Hook error: {e}", file=sys.stderr)
+if __name__ == "__main__":
+    raise SystemExit(main())

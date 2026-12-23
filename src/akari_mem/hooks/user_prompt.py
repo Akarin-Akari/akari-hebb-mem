@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 akari-mem UserPromptSubmit hook for Claude Code.
 
@@ -7,21 +6,25 @@ and outputs matching memories to stderr for Claude to use as context.
 
 No model loading — pure SQLite FTS5 for instant results.
 """
-import sys, os, json, sqlite3
+import json
+import os
+import sqlite3
+import sys
 
 # Setup paths via env_loader
 _project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _src_root = os.path.dirname(_project_root)
 if _src_root not in sys.path:
     sys.path.insert(0, _src_root)
-from akari_mem.env_loader import setup, resolve_config
+from akari_mem.env_loader import resolve_config, setup
+
 setup()
 
 # Resolve data dir from env
 defaults = {"data_dir": os.path.join(_project_root, "data")}
 config_path = os.path.join(_project_root, "config.json")
 if os.path.exists(config_path):
-    with open(config_path, "r", encoding="utf-8") as f:
+    with open(config_path, encoding="utf-8") as f:
         defaults.update(json.load(f))
 config = resolve_config(defaults)
 db_path = os.path.join(config["data_dir"], "akari-mem.db")

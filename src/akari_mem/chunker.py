@@ -12,9 +12,8 @@ Strategy:
 
 Zero external dependencies — pure Python.
 """
-import re
 import logging
-from typing import List
+import re
 
 logger = logging.getLogger("akari-mem.chunker")
 
@@ -27,7 +26,7 @@ def chunk_text(
     text: str,
     max_chars: int = 500,
     overlap: int = 50,
-) -> List[str]:
+) -> list[str]:
     """
     Split text into chunks for vector embedding.
 
@@ -52,7 +51,7 @@ def chunk_text(
     paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
 
     # Stage 2: Break oversized paragraphs into sentences
-    segments: List[str] = []
+    segments: list[str] = []
     for para in paragraphs:
         if len(para) <= max_chars:
             segments.append(para)
@@ -68,7 +67,7 @@ def chunk_text(
                     segments.append(para[i : i + max_chars])
 
     # Stage 3: Merge small segments into chunks ≤ max_chars
-    chunks: List[str] = []
+    chunks: list[str] = []
     current = ""
 
     for seg in segments:
@@ -87,7 +86,7 @@ def chunk_text(
 
     # Stage 4: Add overlap — prepend tail of previous chunk
     if overlap > 0 and len(chunks) > 1:
-        overlapped: List[str] = [chunks[0]]
+        overlapped: list[str] = [chunks[0]]
         for i in range(1, len(chunks)):
             prev_tail = chunks[i - 1][-overlap:]
             overlapped.append(f"{prev_tail}...{chunks[i]}")
