@@ -96,6 +96,7 @@ async def write_memory(
 async def search_memory(
     query: str,
     top_k: int = 5,
+    include_knowledge: bool = False,
 ) -> str:
     """Search for related memories using hybrid retrieval.
 
@@ -105,6 +106,8 @@ async def search_memory(
     Args:
         query: Natural language search query.
         top_k: Maximum number of results to return (1-100, default 5).
+        include_knowledge: Also search the akari_mem knowledge sidecar and
+            merge results with Hebb memories (default False).
     """
     from hebb.retrieval.query_sanitizer import sanitize_query
 
@@ -113,7 +116,12 @@ async def search_memory(
     async with _http_client(timeout=60.0) as client:
         resp = await client.post(
             f"{_base_url()}/api/v1/search",
-            json={"query": query, "top_k": top_k, "strict_recall": True},
+            json={
+                "query": query,
+                "top_k": top_k,
+                "strict_recall": True,
+                "include_knowledge": include_knowledge,
+            },
         )
         resp.raise_for_status()
         data = resp.json()

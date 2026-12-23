@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import math
 import time
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -10,13 +14,143 @@ from pydantic import BaseModel, Field
 from hebb.config.settings import Settings
 from hebb.config.tracking import active_projects
 from hebb.embedding.base import EmbeddingProvider
-from hebb.models.memory import MemoryQuery, SearchResponse
+from hebb.models.memory import Memory, MemoryMetadata, MemoryQuery, MemorySearchResult, SearchResponse
+from hebb.retrieval.federated import (
+    excluded_knowledge_projects,
+    merge_federated_candidates,
+    search_knowledge_sidecar,
+)
 from hebb.retrieval.searcher import MemorySearcher
 from hebb.server.dependencies import get_embedder, get_memory_store, get_searcher, get_settings
 from hebb.storage.base import MemoryStore
 from hebb.utils.audit_log import summarize_hits, write_audit_event
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
+
+_AKARI_PARTITION_ID = "akari_mem"
+
+
+def _safe_unit_score(value: Any, *, default: float) -> float:
+    """Return a finite score clamped to ``[0.0, 1.0]``, or ``default`` when invalid."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return max(0.0, min(1.0, float(value)))
+    return default
+
+
+def _parse_sidecar_tags(raw_tags: Any) -> list[str]:
+    if isinstance(raw_tags, list):
+        return [str(t).strip() for t in raw_tags if str(t).strip()]
+    if isinstance(raw_tags, str):
+        return [t.strip() for t in raw_tags.split(",") if t.strip()]
+    return []
+
+
+def _sidecar_candidate_to_result(candidate: Any) -> MemorySearchResult | None:
+    """Convert a normalized ``akari_mem`` candidate dict into a ``MemorySearchResult``."""
+    if not isinstance(candidate, dict):
+        return None
+    mem_dict = candidate.get("memory")
+    if not isinstance(mem_dict, dict):
+        return None
+
+    content = str(mem_dict.get("content") or "").strip()
+    if not content:
+        return None
+
+    score = _safe_unit_score(candidate.get("score"), default=0.60)
+    relevance_score = _safe_unit_score(candidate.get("relevance_score"), default=score)
+    raw_id = str(mem_dict.get("id") or "").strip()
+    tags = _parse_sidecar_tags(mem_dict.get("tags"))
+    project = str(mem_dict.get("project") or "").strip()
+    metadata = MemoryMetadata.model_validate({"project": project}) if project else MemoryMetadata()
+
+    mem_kwargs: dict[str, Any] = {
+        "partition_id": _AKARI_PARTITION_ID,
+        "content": content,
+        "tags": tags,
+        "metadata": metadata,
+        "source": _AKARI_PARTITION_ID,
+    }
+    if raw_id:
+        mem_kwargs["id"] = raw_id
+
+    return MemorySearchResult(
+        memory=Memory(**mem_kwargs),
+        score=score,
+        recency_score=0.0,
+        importance_score_normalized=0.5,
+        relevance_score=relevance_score,
+    )
+
+
+def _result_to_candidate(result: MemorySearchResult) -> dict[str, Any]:
+    """Wrap a ``MemorySearchResult`` for ``merge_federated_candidates`` without lossy serialization."""
+    return {
+        "score": float(result.score),
+        "relevance_score": float(result.relevance_score),
+        "memory": {
+            "id": result.memory.id,
+            "partition_id": result.memory.partition_id,
+            "content": result.memory.content,
+        },
+        "_result": result,
+    }
+
+
+async def _search_sidecar_async(
+    query_text: str,
+    *,
+    settings: Settings,
+    limit: int,
+    exclude_projects: tuple[str, ...],
+    timeout: float,
+) -> list[dict[str, Any]]:
+    """Run synchronous knowledge-sidecar search off the event loop with graceful fallback."""
+    if timeout <= 0 or limit <= 0:
+        return []
+    try:
+        raw = await asyncio.wait_for(
+            asyncio.to_thread(
+                search_knowledge_sidecar,
+                query_text,
+                settings=settings,
+                limit=limit,
+                exclude_projects=exclude_projects,
+                timeout=timeout,
+            ),
+            timeout=timeout,
+        )
+        return raw if isinstance(raw, list) else []
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.debug("Knowledge sidecar search timed out after %.2fs", timeout)
+        return []
+    except Exception:
+        logger.debug("Knowledge sidecar search failed; degrading to Hebb results", exc_info=True)
+        return []
+
+
+def _merge_sidecar_results(
+    response: SearchResponse,
+    kb_raw: list[dict[str, Any]],
+    *,
+    top_k: int,
+) -> SearchResponse:
+    """Convert sidecar candidates and merge them with Hebb results via quota-fair federation."""
+    kb_results = [converted for item in kb_raw if (converted := _sidecar_candidate_to_result(item)) is not None]
+    if not kb_results:
+        return response
+
+    hebb_pool = [_result_to_candidate(r) for r in response.results]
+    kb_pool = [_result_to_candidate(r) for r in kb_results]
+    merged = merge_federated_candidates(
+        hebb_pool,
+        kb_pool,
+        max_total=top_k,
+        per_source_quota=max(1, top_k // 2),
+    )
+    merged_results = [item["_result"] for item in merged if isinstance(item.get("_result"), MemorySearchResult)]
+    return SearchResponse(results=merged_results, related=response.related)
 
 
 class EmbedRequest(BaseModel):
@@ -74,7 +208,23 @@ async def search_memories(
     if updates:
         query = query.model_copy(update=updates)
     t0 = time.perf_counter()
-    response = await searcher.search(query)
+    if query.include_knowledge:
+        excluded = excluded_knowledge_projects(settings, cwd=None)
+        timeout = float(settings.federated_timeout_seconds)
+        response, kb_raw = await asyncio.gather(
+            searcher.search(query),
+            _search_sidecar_async(
+                query.query,
+                settings=settings,
+                limit=query.top_k,
+                exclude_projects=excluded,
+                timeout=timeout,
+            ),
+        )
+        if kb_raw:
+            response = _merge_sidecar_results(response, kb_raw, top_k=query.top_k)
+    else:
+        response = await searcher.search(query)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     write_audit_event(
@@ -84,6 +234,7 @@ async def search_memories(
             "partition_ids": query.partition_ids,
             "top_k": query.top_k,
             "strict_recall": query.strict_recall,
+            "include_knowledge": query.include_knowledge,
             "min_score": query.min_score,
             "final_min_score": query.final_min_score,
             "weights": {
@@ -106,6 +257,10 @@ async def search_memories(
     # i.e. console browsing and ad-hoc queries, must NOT bias recency/forgetting
     # just by being looked at. Master switch off under benchmarks. (recall F8)
     if settings.recall_strengthening_enabled and query.strict_recall and response.results:
-        await store.update_access_batch([r.memory.id for r in response.results])
+        hebb_ids = [
+            r.memory.id for r in response.results if getattr(r.memory, "partition_id", None) != _AKARI_PARTITION_ID
+        ]
+        if hebb_ids:
+            await store.update_access_batch(hebb_ids)
 
     return response
