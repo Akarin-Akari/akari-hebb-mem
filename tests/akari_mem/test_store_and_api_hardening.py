@@ -398,9 +398,7 @@ def test_deep_endpoint_exclude_projects(monkeypatch: pytest.MonkeyPatch, tmp_pat
         thread.join(timeout=2)
 
 
-def test_loopback_host_and_origin_check_with_arbitrary_port(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_loopback_host_and_origin_check_with_arbitrary_port(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     server, thread, _store, _emb, port = _start_test_server(monkeypatch, tmp_path)
     try:
         assert port != 37801  # Ephemeral arbitrary port
@@ -470,9 +468,7 @@ def test_idle_unload_manager_lock_safety_and_recheck() -> None:
     assert provider.unload_calls == 1
 
 
-def test_event_based_index_queue_and_daemon_defaults(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_event_based_index_queue_and_daemon_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert isinstance(api_server._index_queue, threading.Event)
     assert api_server.DAEMON_PORT == 37801
     assert api_server._stdio_redirected is False
@@ -497,9 +493,7 @@ def test_event_based_index_queue_and_daemon_defaults(
     assert touched.is_set()
 
 
-def test_http_save_update_delete_signal_pending_outbox(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_http_save_update_delete_signal_pending_outbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     server, thread, store, _emb, port = _start_test_server(monkeypatch, tmp_path)
     evt = threading.Event()
     monkeypatch.setattr(api_server, "_index_queue", evt)
@@ -540,6 +534,309 @@ def test_http_save_update_delete_signal_pending_outbox(
         assert evt.is_set()
         assert store.flush_index() == 1
         assert store._collection.count() == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_noop_put_update_does_not_poison_pending_outbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    server, thread, store, _emb, port = _start_test_server(monkeypatch, tmp_path)
+    evt = threading.Event()
+    monkeypatch.setattr(api_server, "_index_queue", evt)
+    try:
+        mid = store.save(
+            "Stable Title",
+            "quantum vector alpha stable content",
+            tags="stable",
+            project="p1",
+        )
+        assert store._collection.count() == 1
+
+        evt.clear()
+        status, _, upd = _http_request(
+            port,
+            "PUT",
+            "/update",
+            body={
+                "id": mid,
+                "title": "Stable Title",
+                "text": "quantum vector alpha stable content",
+                "tags": "stable",
+                "project": "p1",
+            },
+        )
+        assert status == 200
+        assert upd["changed_fields"] == []
+        assert upd["reindex_queued"] is False
+        assert not evt.is_set()
+
+        # Pending outbox must remain clean so vector search still returns the record.
+        conn = sqlite3.connect(store.db_path)
+        pending_rows = conn.execute("SELECT id, revision FROM pending").fetchall()
+        conn.close()
+        assert pending_rows == []
+
+        status, headers, results = _http_request(port, "GET", "/deep?q=quantum&limit=5")
+        assert status == 200
+        assert headers.get("x-ahm-search-mode") == "hybrid"
+        assert [r["id"] for r in results] == [mid]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_flush_index_preserves_pending_tombstone_on_chroma_delete_error(tmp_path: Path) -> None:
+    emb = FakeEmbeddingProvider()
+    store = MemoryStore(data_dir=str(tmp_path), embedding_provider=emb)
+    mid = store.save("To Delete", "quantum alpha delete failure test", project="p1")
+    assert store._collection.count() == 1
+
+    # Enqueue a delete tombstone in SQLite.
+    conn = sqlite3.connect(store.db_path)
+    conn.execute("DELETE FROM memories WHERE id = ?", (mid,))
+    conn.commit()
+    conn.close()
+
+    original_delete = store._collection.delete
+
+    def failing_delete(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("transient chroma failure")
+
+    store._collection.delete = failing_delete  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="transient chroma failure"):
+        store.flush_index()
+    store._collection.delete = original_delete  # type: ignore[method-assign]
+
+    # Tombstone must NOT have been acknowledged, and vector stays until retry succeeds.
+    conn = sqlite3.connect(store.db_path)
+    remaining = conn.execute("SELECT id FROM pending").fetchall()
+    conn.close()
+    assert remaining == [(mid,)]
+    assert store._collection.count() == 1
+
+    # Once Chroma recovers, retry flushes the tombstone and deletes the vector.
+    assert store.flush_index() == 1
+    assert store._collection.count() == 0
+    conn = sqlite3.connect(store.db_path)
+    assert conn.execute("SELECT id FROM pending").fetchall() == []
+    conn.close()
+
+
+def test_embedding_model_change_and_startup_warmup_coordination(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Seed store with model v1 and flush so pending is empty.
+    v1_store = MemoryStore(
+        data_dir=str(tmp_path),
+        embedding_provider=FakeEmbeddingProvider("test/model-v1"),
+    )
+    v1_store.save("Seeded", "quantum vector alpha seeded", project="p1")
+    assert v1_store._collection.count() == 1
+
+    # 1) _background_warmup with model v2 detects model change, populates pending,
+    #    and signals _index_queue.set().
+    evt = threading.Event()
+    monkeypatch.setattr(api_server, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(api_server, "DB_PATH", v1_store.db_path)
+    monkeypatch.setattr(api_server, "_store", None)
+    monkeypatch.setattr(api_server, "_warmup_state", "idle")
+    monkeypatch.setattr(api_server, "_index_queue", evt)
+    monkeypatch.setattr(
+        "akari_mem.embeddings.create_provider",
+        lambda _cfg: FakeEmbeddingProvider("test/model-v2"),
+    )
+    monkeypatch.setattr("akari_mem.rerank.create_reranker", lambda _cfg: None)
+    monkeypatch.setattr(api_server.time, "sleep", lambda _s: None)
+
+    api_server._background_warmup()
+    assert api_server._warmup_state == "ready"
+    assert api_server._pending_count(v1_store.db_path) == 1
+    assert evt.is_set()
+    assert api_server._store is not None
+    assert api_server._store.flush_index() == 1
+
+    # 2) Synchronous get_store() fallback with model v3 also signals _index_queue.set().
+    evt.clear()
+    monkeypatch.setattr(api_server, "_store", None)
+    monkeypatch.setattr(api_server, "_warmup_state", "idle")
+    monkeypatch.setattr(
+        "akari_mem.embeddings.create_provider",
+        lambda _cfg: FakeEmbeddingProvider("test/model-v3"),
+    )
+    store_v3 = api_server.get_store()
+    assert api_server._pending_count(store_v3.db_path) == 1
+    assert evt.is_set()
+    assert store_v3.flush_index() == 1
+
+    # 3) Startup coordination: when _warmup_state is set to "loading" before spawning
+    #    threads (or entered in _background_warmup before sleeping), a concurrent
+    #    get_store() call waits for warmup instead of loading a duplicate provider.
+    real_sleep = time.sleep
+    create_calls = 0
+    warmup_entered_sleep = threading.Event()
+
+    def spy_sleep(seconds: float) -> None:
+        if seconds == 0.5:
+            warmup_entered_sleep.set()
+            real_sleep(0.08)
+        else:
+            real_sleep(seconds)
+
+    def counting_create_provider(_cfg: Any) -> FakeEmbeddingProvider:
+        nonlocal create_calls
+        create_calls += 1
+        return FakeEmbeddingProvider("test/model-v3")
+
+    monkeypatch.setattr(api_server, "_store", None)
+    monkeypatch.setattr(api_server, "_warmup_state", "loading")
+    monkeypatch.setattr(api_server.time, "sleep", spy_sleep)
+    monkeypatch.setattr("akari_mem.embeddings.create_provider", counting_create_provider)
+
+    warmup_thread = threading.Thread(target=api_server._background_warmup)
+    warmup_thread.start()
+    assert warmup_entered_sleep.wait(timeout=2)
+    # Concurrent get_store() (like _index_worker) must wait on warmup, not double-load.
+    got_store = api_server.get_store(timeout=5.0)
+    warmup_thread.join(timeout=5)
+    assert got_store is api_server._store
+    assert create_calls == 1
+
+
+def test_idle_unload_does_not_evict_slow_deep_or_embed_and_invalid_embed_no_touch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class SlowFakeEmbeddingProvider(FakeEmbeddingProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.delay = 0.0
+            self.embed_started = threading.Event()
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            self.embed_started.set()
+            if self.delay > 0:
+                time.sleep(self.delay)
+            return super().embed(texts)
+
+    provider = SlowFakeEmbeddingProvider()
+    server, thread, store, _emb, port = _start_test_server(monkeypatch, tmp_path, provider=provider)
+    mgr = api_server.IdleUnloadManager(idle_timeout_seconds=0.04, check_interval=0.02)
+    mgr.register("embedding", lambda: provider)
+    monkeypatch.setattr(api_server, "_unload_mgr", mgr)
+    try:
+        store.save("Slow Query Doc", "quantum alpha slow embed test", project="p1")
+
+        # 1) Invalid POST /embed (400) must NOT touch _unload_mgr.
+        with mgr._lock:
+            mgr._last_activity = 0.0
+        status_bad, _, _ = _http_request(port, "POST", "/embed", body={"model": 123, "texts": "invalid"})
+        assert status_bad == 400
+        with mgr._lock:
+            assert mgr._last_activity == 0.0
+
+        # 2) Slow /deep exceeding idle_timeout: watchdog racing on _deep_search_lock
+        #    must observe the post-request touch() from finally and NOT unload.
+        provider.delay = 0.12
+        provider.embed_started.clear()
+        mgr.touch()
+        time.sleep(0.06)
+
+        deep_result: list[int] = []
+
+        def run_deep() -> None:
+            s, _, _ = _http_request(port, "GET", "/deep?q=quantum&limit=5")
+            deep_result.append(s)
+
+        req_t = threading.Thread(target=run_deep)
+        req_t.start()
+        assert provider.embed_started.wait(timeout=2)
+        # Wait until idle_timeout elapses from entry touch(), then run watchdog.
+        time.sleep(0.06)
+        watchdog_t = threading.Thread(target=mgr._check_once)
+        watchdog_t.start()
+        req_t.join(timeout=5)
+        watchdog_t.join(timeout=5)
+        assert deep_result == [200]
+        assert provider.loaded is True
+        assert provider.unload_calls == 0
+
+        # 3) Slow /embed exceeding idle_timeout: same protection via finally touch().
+        provider.embed_started.clear()
+        mgr.touch()
+        time.sleep(0.06)
+        embed_result: list[int] = []
+
+        def run_embed() -> None:
+            s, _, _ = _http_request(
+                port,
+                "POST",
+                "/embed",
+                body={"model": provider.model_name, "texts": ["quantum"]},
+            )
+            embed_result.append(s)
+
+        req_t2 = threading.Thread(target=run_embed)
+        req_t2.start()
+        assert provider.embed_started.wait(timeout=2)
+        time.sleep(0.06)
+        watchdog_t2 = threading.Thread(target=mgr._check_once)
+        watchdog_t2.start()
+        req_t2.join(timeout=5)
+        watchdog_t2.join(timeout=5)
+        assert embed_result == [200]
+        assert provider.loaded is True
+        assert provider.unload_calls == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_duplicate_host_and_origin_headers_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import socket
+
+    server, thread, _store, _emb, port = _start_test_server(monkeypatch, tmp_path)
+
+    def send_raw(raw_request: bytes) -> int:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(raw_request)
+            response = sock.recv(4096).decode("iso-8859-1", errors="replace")
+        status_line = response.splitlines()[0]
+        return int(status_line.split()[1])
+
+    try:
+        # Duplicate Host with evil second header must be 403.
+        raw_dup_host_evil = (
+            f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.com\r\nConnection: close\r\n\r\n"
+        ).encode("ascii")
+        assert send_raw(raw_dup_host_evil) == 403
+
+        # Duplicate Host even if both are loopback must be 403.
+        raw_dup_host_loopback = (
+            f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii")
+        assert send_raw(raw_dup_host_loopback) == 403
+
+        # Duplicate Origin with evil second header must be 403.
+        raw_dup_origin_evil = (
+            f"GET /health HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Origin: http://127.0.0.1:{port}\r\n"
+            f"Origin: https://evil.com\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        assert send_raw(raw_dup_origin_evil) == 403
+
+        # Duplicate Origin even if both are loopback must be 403.
+        raw_dup_origin_loopback = (
+            f"GET /health HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Origin: http://127.0.0.1:{port}\r\n"
+            f"Origin: http://localhost:{port}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        assert send_raw(raw_dup_origin_loopback) == 403
     finally:
         server.shutdown()
         server.server_close()
