@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 akari-mem HTTP daemon server.
 
@@ -20,44 +19,62 @@ Endpoints (向后兼容 + MCP 新增):
   GET    /health                                      → 健康检查（含 warmup 状态）
   GET    /list?limit=N                                → 最近 N 条
   GET    /search?q=&limit=&project=&tags=             → 快速 FTS5 搜索 (jieba 分词)
-  GET    /deep?q=&limit=&project=&tags=               → 深度向量+keyword+rerank 搜索
+  GET    /deep?q=&limit=&project=&tags=&exclude_projects= → 深度向量+keyword+rerank 搜索
   GET    /memory?id=N                                 → 单条完整内容 (MCP 新增)
-  POST   /save  body:{title,text,tags,project}        → 异步保存 (SQLite 即时 + ChromaDB 排队)
+  POST   /embed body:{model,texts}                    → 共享 embedding 计算 (409 on model mismatch)
+  POST   /save  body:{title,text,tags,project}        → 异步保存 (SQLite pending outbox + ChromaDB 后台刷盘)
   PUT    /update body:{id,title?,text?,tags?,project?} → 部分更新 (SQLite+FTS5 同步 + ChromaDB 异步)
-  DELETE /delete?id=N                                 → 同步删除 (SQLite + ChromaDB)
+  DELETE /delete?id=N                                 → 同步删除 (SQLite + pending tombstone → ChromaDB)
   GET    /stats                                       → 统计信息
   POST   /shutdown                                    → 优雅停机 (MCP 新增)
 """
+
+from __future__ import annotations
+
 import os
 import sys
 
 # ──────────────────────────────────────────────────────────────
-# CRITICAL: Redirect OS-level stderr (fd 2) to a file BEFORE any imports
-# 与 server.py 的逻辑保持一致：native libraries (ORT, cuDNN, TRT, transformers)
-# 写 fd 2 不走 Python，如果上游不消费会阻塞数十分钟。
-# 注意：daemon 进程 stderr 也要重定向，避免 DETACHED_PROCESS 下的 fd 异常。
+# CRITICAL: Redirect OS-level stdout/stderr (fd 1/2) to log files
+# ONLY in --daemon mode (NOT at bare import time so pytest and
+# foreground debugging are not hijacked).
+# Native libraries (ORT, cuDNN, TRT, transformers) write to fd 2
+# directly; redirecting before heavy imports prevents pipe blocks.
 # ──────────────────────────────────────────────────────────────
-try:
+_stdio_redirected = False
+
+
+def _redirect_daemon_stdio(data_dir: str) -> None:
+    """Redirect OS-level fd 1/2 to daemon-stdout.log / daemon-stderr.log."""
+    global _stdio_redirected
+    if _stdio_redirected:
+        return
+    _stdio_redirected = True
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        stderr_log = os.path.join(data_dir, "daemon-stderr.log")
+        fd = os.open(stderr_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        os.dup2(fd, 2)
+        os.close(fd)
+        sys.stderr = os.fdopen(2, "w", buffering=1, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+    # stdout 同样重定向 (DETACHED_PROCESS 下 stdout 也无效)
+    try:
+        stdout_log = os.path.join(data_dir, "daemon-stdout.log")
+        fd_out = os.open(stdout_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        os.dup2(fd_out, 1)
+        os.close(fd_out)
+        sys.stdout = os.fdopen(1, "w", buffering=1, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+if "--daemon" in sys.argv:
     _SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
     _DATA_DIR = os.path.join(_SERVER_DIR, "data")
-    os.makedirs(_DATA_DIR, exist_ok=True)
-    _STDERR_LOG = os.path.join(_DATA_DIR, "daemon-stderr.log")
-    _fd = os.open(_STDERR_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-    os.dup2(_fd, 2)
-    os.close(_fd)
-    sys.stderr = os.fdopen(2, "w", buffering=1, encoding="utf-8", errors="replace")
-except Exception:
-    pass
-
-# stdout 同样重定向 (DETACHED_PROCESS 下 stdout 也无效)
-try:
-    _STDOUT_LOG = os.path.join(_DATA_DIR, "daemon-stdout.log")
-    _fd_out = os.open(_STDOUT_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-    os.dup2(_fd_out, 1)
-    os.close(_fd_out)
-    sys.stdout = os.fdopen(1, "w", buffering=1, encoding="utf-8", errors="replace")
-except Exception:
-    pass
+    _redirect_daemon_stdio(_DATA_DIR)
 
 # ──────────────────────────────────────────────────────────────
 # CRITICAL: Preload CUDA + cuDNN DLLs from PyTorch's bundled runtime
@@ -67,6 +84,7 @@ except Exception:
 if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
     try:
         import ctypes as _ctypes
+
         _venv_site = os.path.join(
             os.path.dirname(sys.executable), "..", "Lib", "site-packages"
         )
@@ -118,23 +136,27 @@ os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", os.environ.get("AKARI_MODEL_
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
+import ipaddress
 import json
-import sqlite3
 import logging
-import socket
-import threading
-import queue as _queue_mod
-import time
 import signal
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+import socket
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 _SRC_ROOT = os.path.dirname(_PROJECT_ROOT)
 if _SRC_ROOT not in sys.path:
     sys.path.insert(0, _SRC_ROOT)
 
-from akari_mem.env_loader import setup, resolve_config
+from akari_mem.env_loader import resolve_config, setup
+
 setup()
 
 # ──────────────────────────────────────────────────────────────
@@ -146,7 +168,8 @@ _BAD_PATH_MARKERS = [
     os.path.normcase(r"C:\Python314"),
 ]
 sys.path[:] = [
-    _p for _p in sys.path
+    _p
+    for _p in sys.path
     if not any(
         os.path.normcase(os.path.abspath(_p)).startswith(_bad)
         for _bad in _BAD_PATH_MARKERS
@@ -161,18 +184,20 @@ try:
 except ImportError:
     pass
 
+from akari_mem.store import MemoryStore
 from akari_mem.tokenizer import tokenize_for_fts, tokenize_query
 
 CONFIG_PATH = os.path.join(_PROJECT_ROOT, "config.json")
 
-def load_config():
-    defaults = {
+
+def load_config() -> dict[str, Any]:
+    defaults: dict[str, Any] = {
         "data_dir": os.path.join(_PROJECT_ROOT, "data"),
         "embedding": {"mode": "default"},
         "log_level": "INFO",
     }
     if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
             defaults.update(json.load(f))
     return resolve_config(defaults)
 
@@ -182,11 +207,12 @@ DATA_DIR = config["data_dir"]
 DB_PATH = os.path.join(DATA_DIR, "akari-mem.db")
 PIDFILE = os.path.join(DATA_DIR, "daemon.pid")
 
-# Daemon config (host/port/idle_shutdown)
+# Daemon config (host/port/idle_shutdown) — default port 37801 (overridable via config.json or --port)
 _daemon_cfg = config.get("daemon", {}) if isinstance(config, dict) else {}
 DAEMON_HOST = _daemon_cfg.get("host", "127.0.0.1")
-DAEMON_PORT = int(_daemon_cfg.get("port", 37800))
+DAEMON_PORT = int(_daemon_cfg.get("port", 37801))
 DAEMON_IDLE_SHUTDOWN = float(_daemon_cfg.get("idle_shutdown_seconds", 1800.0))
+
 
 # Pre-import torch only when needed (local embedding/rerank mode)
 def _peek_mode(section: str) -> str:
@@ -194,6 +220,7 @@ def _peek_mode(section: str) -> str:
         return str(config.get(section, {}).get("mode", "")).lower()
     except Exception:
         return ""
+
 
 _emb_mode = _peek_mode("embedding")
 _rnk_mode = _peek_mode("rerank")
@@ -220,19 +247,20 @@ logger = logging.getLogger("akari-daemon")
 # ──────────────────────────────────────────────────────────────
 # Store + Background Workers (从 server.py 搬过来)
 # ──────────────────────────────────────────────────────────────
-_store = None
+_store: MemoryStore | None = None
 _store_lock = threading.Lock()
-_warmup_state = "idle"          # idle → loading → ready | failed
+_warmup_state = "idle"  # idle → loading → ready | failed
 _warmup_error: str = ""
-_index_queue: "_queue_mod.Queue" = _queue_mod.Queue()
-_last_request_at = 0.0          # 用于 daemon 自我关闭
+_index_queue = threading.Event()
+_index_stop = threading.Event()
+_last_request_at = 0.0  # 用于 daemon 自我关闭
 _request_lock = threading.Lock()
 
-# Concurrency control for deep search (one ONNX session at a time)
+# Concurrency control for deep search / embedding / idle-unload
 _deep_search_lock = threading.Lock()
 
 
-def _touch_request():
+def _touch_request() -> None:
     """每个 HTTP 请求都会 touch，用于 idle-shutdown / idle-unload。"""
     global _last_request_at
     with _request_lock:
@@ -243,24 +271,24 @@ def _touch_request():
 # Idle-Unload Watchdog (从 server.py 搬过来)
 # ──────────────────────────────────────────────────────────────
 class IdleUnloadManager:
-    def __init__(self, idle_timeout_seconds=600.0, check_interval=60.0):
+    def __init__(self, idle_timeout_seconds: float = 600.0, check_interval: float = 60.0):
         self.idle_timeout = idle_timeout_seconds
         self.check_interval = check_interval
         self._last_activity = 0.0
         self._lock = threading.Lock()
-        self._targets = []
+        self._targets: list[tuple[str, Any]] = []
         self._stop = threading.Event()
-        self._thread = None
+        self._thread: threading.Thread | None = None
         self.enabled = True
 
-    def register(self, name, get_provider_fn):
+    def register(self, name: str, get_provider_fn: Any) -> None:
         self._targets.append((name, get_provider_fn))
 
-    def touch(self):
+    def touch(self) -> None:
         with self._lock:
             self._last_activity = time.monotonic()
 
-    def start(self):
+    def start(self) -> None:
         if self._thread is not None:
             return
         self._thread = threading.Thread(
@@ -268,34 +296,46 @@ class IdleUnloadManager:
         )
         self._thread.start()
 
-    def stop(self):
+    def stop(self) -> None:
         self._stop.set()
 
-    def _loop(self):
-        while not self._stop.wait(self.check_interval):
-            if not self.enabled:
-                continue
-            with self._lock:
-                last = self._last_activity
-            if last == 0.0:
-                continue
-            idle_for = time.monotonic() - last
-            if idle_for < self.idle_timeout:
-                continue
-            for name, get_provider in self._targets:
-                try:
-                    p = get_provider()
-                    if p is None:
-                        continue
-                    if hasattr(p, "is_loaded") and p.is_loaded():
-                        logger.info(
-                            f"[idle-unload] {name} idle for {idle_for:.0f}s, unloading"
-                        )
-                        p.unload()
-                except Exception as e:
-                    logger.warning(f"[idle-unload] failed to unload {name}: {e}")
-            with self._lock:
+    def _check_once(self) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            last = self._last_activity
+        if last == 0.0:
+            return
+        idle_for = time.monotonic() - last
+        if idle_for < self.idle_timeout:
+            return
+        for name, get_provider in self._targets:
+            try:
+                p = get_provider()
+                if p is None:
+                    continue
+                if hasattr(p, "is_loaded") and p.is_loaded():
+                    # Serialize unload with active deep_search / embed calls and
+                    # re-check _last_activity after acquiring _deep_search_lock.
+                    with _deep_search_lock:
+                        with self._lock:
+                            current_last = self._last_activity
+                        if current_last != last:
+                            continue
+                        if hasattr(p, "is_loaded") and p.is_loaded():
+                            logger.info(
+                                f"[idle-unload] {name} idle for {idle_for:.0f}s, unloading"
+                            )
+                            p.unload()
+            except Exception as e:
+                logger.warning(f"[idle-unload] failed to unload {name}: {e}")
+        with self._lock:
+            if self._last_activity == last:
                 self._last_activity = 0.0
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.check_interval):
+            self._check_once()
 
 
 _iu_cfg = config.get("idle_unload", {}) if isinstance(config, dict) else {}
@@ -310,7 +350,7 @@ _unload_mgr = IdleUnloadManager(
 _unload_mgr.enabled = _iu_enabled
 
 
-def _register_unload_targets():
+def _register_unload_targets() -> None:
     if "embedding" in _iu_targets:
         _unload_mgr.register(
             "embedding",
@@ -326,7 +366,7 @@ def _register_unload_targets():
 # ──────────────────────────────────────────────────────────────
 # Store accessor + warmup (从 server.py 搬过来, 精简)
 # ──────────────────────────────────────────────────────────────
-def _warmup_log(msg):
+def _warmup_log(msg: str) -> None:
     try:
         with open(os.path.join(DATA_DIR, "warmup.log"), "a", encoding="utf-8") as f:
             f.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
@@ -335,7 +375,7 @@ def _warmup_log(msg):
         pass
 
 
-def get_store(timeout=60.0):
+def get_store(timeout: float = 60.0) -> MemoryStore:
     """获取 MemoryStore 全局单例，与 warmup 线程协作。"""
     global _store
     if _store is not None:
@@ -357,14 +397,14 @@ def get_store(timeout=60.0):
         if _store is None:
             from akari_mem.embeddings import create_provider
             from akari_mem.rerank import create_reranker
-            from akari_mem.store import MemoryStore
+
             p = create_provider(config.get("embedding", {}))
             r = create_reranker(config.get("rerank", {}))
             _store = MemoryStore(data_dir=DATA_DIR, embedding_provider=p, reranker=r)
     return _store
 
 
-def _background_warmup():
+def _background_warmup() -> None:
     global _warmup_state, _warmup_error, _store
     time.sleep(0.5)  # let HTTP server start
     _warmup_state = "loading"
@@ -372,7 +412,7 @@ def _background_warmup():
         _warmup_log("Warmup started")
         from akari_mem.embeddings import create_provider
         from akari_mem.rerank import create_reranker
-        from akari_mem.store import MemoryStore as _MS
+
         _warmup_log("Step 1: create_provider...")
         p = create_provider(config.get("embedding", {}))
         _warmup_log(f"Step 1 done: {type(p).__name__}")
@@ -380,10 +420,7 @@ def _background_warmup():
         r = create_reranker(config.get("rerank", {}))
         _warmup_log(f"Step 2 done: {type(r).__name__}")
         # Step 2.5 — eager-load reranker ONNX session so the first /deep call
-        # does NOT pay the ~3s lazy-init penalty. NoReranker/APIReranker have
-        # no _load method and silently skip; LocalReranker/FastEmbedReranker/
-        # OnnxReranker all expose _load() and will fully materialize here.
-        # Failure is non-fatal — store can still serve via lazy init on first call.
+        # does NOT pay the ~3s lazy-init penalty.
         try:
             _eager_load_fn = getattr(r, "_load", None)
             if callable(_eager_load_fn):
@@ -400,133 +437,131 @@ def _background_warmup():
                 f"Step 2.5 FAILED (continuing with lazy init fallback): {_eager_err}"
             )
         _warmup_log("Step 3: MemoryStore init...")
-        _store_obj = _MS(data_dir=DATA_DIR, embedding_provider=p, reranker=r)
+        _store_obj = MemoryStore(data_dir=DATA_DIR, embedding_provider=p, reranker=r)
         _warmup_log("Step 3 done")
-        _store = _store_obj
+        with _store_lock:
+            if _store is None:
+                _store = _store_obj
+        try:
+            tokenize_for_fts("分词")
+        except Exception as exc:
+            _warmup_log(f"Tokenizer warmup failed, retry on first use: {exc}")
         _warmup_state = "ready"
+        try:
+            _unload_mgr.touch()
+        except Exception:
+            pass
         _warmup_log("Warmup COMPLETE")
     except Exception as e:
         _warmup_state = "failed"
         _warmup_error = str(e)
         import traceback
+
         _warmup_log(f"Warmup FAILED: {e}\n{traceback.format_exc()}")
 
 
 # ──────────────────────────────────────────────────────────────
-# Save fast-path: SQLite immediate + ChromaDB async queue
-# (从 server.py 搬过来)
+# Save fast-path: SQLite immediate + durable pending outbox worker
 # ──────────────────────────────────────────────────────────────
-def _save_to_sqlite(title, text, tags, project, source):
-    from datetime import datetime, timezone
+def _save_to_sqlite(title: str, text: str, tags: str, project: str, source: str) -> int:
     now = datetime.now(timezone.utc).isoformat()
-    db = sqlite3.connect(DB_PATH)
-    cur = db.execute(
-        "INSERT INTO memories (title, text, tags, project, source, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (title, text, tags, project, source, now, now),
-    )
-    mem_id = cur.lastrowid
-    tok_title = tokenize_for_fts(title)
-    tok_text = tokenize_for_fts(text)
-    db.execute(
-        "INSERT INTO memories_fts(rowid, title, text, tags) VALUES (?, ?, ?, ?)",
-        (mem_id, tok_title, tok_text, tags),
-    )
-    db.commit()
-    db.close()
+    with closing(_db()) as db, db:
+        cur = db.execute(
+            "INSERT INTO memories (title, text, tags, project, source, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (title, text, tags, project, source, now, now),
+        )
+        assert cur.lastrowid is not None
+        mem_id = int(cur.lastrowid)
+        tok_title = tokenize_for_fts(title)
+        tok_text = tokenize_for_fts(text)
+        db.execute(
+            "INSERT INTO memories_fts(rowid, title, text, tags) VALUES (?, ?, ?, ?)",
+            (mem_id, tok_title, tok_text, tags),
+        )
     return mem_id
 
 
-def _index_worker():
-    """后台线程: 消费 _index_queue 把 memory 写入 ChromaDB。
-
-    支持 save 和 update 两种场景:
-    - save: delete 是 no-op (新记录没有旧 chunks)
-    - update: delete 先清理旧 chunks，再 add 新 chunks
-    """
-    from akari_mem.chunker import chunk_text
-    while True:
-        item = _index_queue.get()
-        if item is None:
+def _index_worker() -> None:
+    """后台线程: 被 _index_queue (threading.Event) 唤醒后将 SQLite pending outbox 刷到 ChromaDB。"""
+    while not _index_stop.is_set():
+        _index_queue.wait()
+        if _index_stop.is_set():
             break
-        mem_id, title, text, tags, project, source = item
+        _index_queue.clear()
         try:
-            try:
-                _unload_mgr.touch()
-            except Exception:
-                pass
-            store = get_store()
-            # Delete old chunks first (idempotent: no-op for new saves)
-            try:
-                store._collection.delete(where={"sqlite_id": mem_id})
-            except Exception:
-                # Fallback: try by id pattern
+            with _deep_search_lock:
+                get_store().flush_index()
                 try:
-                    store._collection.delete(ids=[f"mem_{mem_id}"])
+                    _unload_mgr.touch()
                 except Exception:
                     pass
-            document = f"{title}\n{text}"
-            chunks = chunk_text(document)
-            base_meta = {
-                "sqlite_id": mem_id,
-                "title": title[:200],
-                "tags": tags,
-                "project": project,
-                "source": source,
-            }
-            if len(chunks) <= 1:
-                store._collection.add(
-                    ids=[f"mem_{mem_id}"],
-                    documents=[document],
-                    metadatas=[{**base_meta, "chunk_index": 0, "total_chunks": 1}],
-                )
-            else:
-                ids = [f"mem_{mem_id}_chunk_{i}" for i in range(len(chunks))]
-                metas = [
-                    {**base_meta, "chunk_index": i, "total_chunks": len(chunks)}
-                    for i in range(len(chunks))
-                ]
-                store._collection.add(ids=ids, documents=chunks, metadatas=metas)
-            logger.info(f"Indexed memory #{mem_id} ({len(chunks)} chunks)")
-        except Exception as e:
-            logger.exception(f"Failed to index #{mem_id}: {e}")
-        _index_queue.task_done()
+        except Exception:
+            logger.exception("Index pending, retrying in 10s")
+            if _index_stop.wait(10.0):
+                break
+            _index_queue.set()
+
+
+def _pending_count() -> int:
+    if not os.path.exists(DB_PATH):
+        return 0
+    with closing(_db()) as db:
+        try:
+            return int(db.execute("SELECT COUNT(*) FROM pending").fetchone()[0])
+        except sqlite3.OperationalError:
+            return 0
 
 
 # ──────────────────────────────────────────────────────────────
 # Direct SQLite helpers (instant, no models)
 # ──────────────────────────────────────────────────────────────
-def _db():
+def _db() -> sqlite3.Connection:
     db = sqlite3.connect(DB_PATH)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA busy_timeout=5000")
     return db
 
 
-def _list_recent(limit=10):
+def _list_recent(limit: int = 10) -> list[dict[str, Any]]:
     if not os.path.exists(DB_PATH):
         return []
-    db = _db()
-    rows = db.execute(
-        "SELECT * FROM memories ORDER BY id DESC LIMIT ?", (limit,)
-    ).fetchall()
-    db.close()
+    with closing(_db()) as db:
+        rows = db.execute(
+            "SELECT * FROM memories ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
-def _quick_search(query, limit=5, project=None, tags=None):
+def _quick_search(
+    query: str,
+    limit: int = 5,
+    project: str | None = None,
+    tags: str | None = None,
+    projects: list[str] | tuple[str, ...] | None = None,
+    exclude_projects: list[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
     """FTS5 keyword search with jieba tokenization and optional filters."""
     if not os.path.exists(DB_PATH):
+        return []
+    if projects is not None and len(projects) == 0:
         return []
     tokenized = tokenize_query(query)
 
     extra_where = ""
-    extra_params = []
+    extra_params: list[Any] = []
+    if projects is not None:
+        extra_where += " AND m.project IN (" + ",".join("?" * len(projects)) + ")"
+        extra_params.extend(projects)
     if project:
         extra_where += " AND m.project = ?"
         extra_params.append(project)
+    if exclude_projects:
+        extra_where += " AND m.project NOT IN (" + ",".join("?" * len(exclude_projects)) + ")"
+        extra_params.extend(exclude_projects)
     if tags:
-        extra_where += " AND m.tags LIKE ?"
-        extra_params.append(f"%{tags}%")
+        extra_where += " AND instr(lower(m.tags), lower(?)) > 0"
+        extra_params.append(tags)
 
     base_sql = (
         "SELECT m.* FROM memories m "
@@ -534,42 +569,41 @@ def _quick_search(query, limit=5, project=None, tags=None):
         "WHERE memories_fts MATCH ?" + extra_where + " "
         "ORDER BY rank LIMIT ?"
     )
-    db = _db()
-    try:
-        rows = db.execute(base_sql, (tokenized, *extra_params, limit)).fetchall()
-    except Exception:
-        # FTS5 syntax fallback → OR terms
-        terms = [t.strip() for t in tokenized.split() if t.strip()]
-        fts_q = " OR ".join(f'"{t}"' for t in terms)
+    with closing(_db()) as db:
         try:
-            rows = db.execute(base_sql, (fts_q, *extra_params, limit)).fetchall()
+            rows = db.execute(base_sql, (tokenized, *extra_params, limit)).fetchall()
         except Exception:
-            rows = []
-    db.close()
+            # FTS5 syntax fallback → OR terms
+            terms = [t.strip() for t in tokenized.split() if t.strip()]
+            fts_q = " OR ".join(f'"{t}"' for t in terms)
+            try:
+                rows = db.execute(base_sql, (fts_q, *extra_params, limit)).fetchall()
+            except Exception:
+                rows = []
     return [dict(r) for r in rows]
 
 
-def _get_memory(memory_id):
+def _get_memory(memory_id: int) -> dict[str, Any] | None:
     if not os.path.exists(DB_PATH):
         return None
-    db = _db()
-    row = db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
-    db.close()
+    with closing(_db()) as db:
+        row = db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
     return dict(row) if row else None
 
 
-def _delete_full(memory_id):
-    """同步删除 SQLite + FTS5 + ChromaDB（如果 store 已加载）。"""
+def _delete_full(memory_id: int) -> bool:
+    """同步删除 SQLite + FTS5，并通过 pending tombstone 异步清理 ChromaDB。"""
     db = _db()
-    # Read original data for FTS5 content-sync delete
-    row = db.execute(
-        "SELECT title, text, tags FROM memories WHERE id = ?", (memory_id,)
-    ).fetchone()
-    if not row:
-        db.close()
-        return False
-    # Delete from FTS5 first (requires original values for content-sync)
     try:
+        db.execute("BEGIN IMMEDIATE")
+        # Read original data for FTS5 content-sync delete
+        row = db.execute(
+            "SELECT title, text, tags FROM memories WHERE id = ?", (memory_id,)
+        ).fetchone()
+        if not row:
+            db.rollback()
+            return False
+        # Delete from FTS5 first (requires original values for content-sync)
         tok_title = tokenize_for_fts(row["title"])
         tok_text = tokenize_for_fts(row["text"])
         db.execute(
@@ -577,22 +611,24 @@ def _delete_full(memory_id):
             "VALUES ('delete', ?, ?, ?, ?)",
             (memory_id, tok_title, tok_text, row["tags"]),
         )
-    except Exception as e:
-        logger.warning(f"FTS5 delete for #{memory_id} failed (non-fatal): {e}")
-    # Delete from SQLite
-    cur = db.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-    db.commit()
-    deleted = cur.rowcount > 0
-    db.close()
-    if deleted and _store is not None:
-        try:
-            _store._collection.delete(where={"sqlite_id": memory_id})
-        except Exception:
-            pass
+        # Delete from SQLite (AFTER DELETE trigger enqueues tombstone in pending)
+        cur = db.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+        db.commit()
+        deleted = cur.rowcount > 0
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+    if deleted:
+        _index_queue.set()
     return deleted
 
 
-def _update_in_sqlite(memory_id, updates):
+def _update_in_sqlite(
+    memory_id: int, updates: dict[str, Any]
+) -> tuple[dict[str, Any] | None, set[str] | None]:
     """
     部分更新 SQLite + FTS5。
 
@@ -604,46 +640,45 @@ def _update_in_sqlite(memory_id, updates):
     Returns:
         (updated_record_dict, changed_fields_set) 或 (None, None) if not found
     """
-    from datetime import datetime, timezone
-
     db = _db()
-    row = db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
-    if not row:
-        db.close()
-        return None, None
-
-    old = dict(row)
-    changed = set()
-
-    # Determine which fields actually change
-    updatable = ("title", "text", "tags", "project")
-    set_clauses = []
-    params = []
-    for field in updatable:
-        if field in updates:
-            new_val = updates[field]
-            if new_val != old[field]:
-                changed.add(field)
-            set_clauses.append(f"{field} = ?")
-            params.append(new_val)
-
-    if not set_clauses:
-        db.close()
-        return old, set()  # nothing to update
-
-    # Always bump updated_at
-    now = datetime.now(timezone.utc).isoformat()
-    set_clauses.append("updated_at = ?")
-    params.append(now)
-    params.append(memory_id)
-
-    db.execute(
-        f"UPDATE memories SET {', '.join(set_clauses)} WHERE id = ?",
-        params,
-    )
-
-    # FTS5 content-sync: delete old → insert new
     try:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        if not row:
+            db.rollback()
+            return None, None
+
+        old = dict(row)
+        changed: set[str] = set()
+
+        # Determine which fields actually change
+        updatable = ("title", "text", "tags", "project")
+        set_clauses: list[str] = []
+        params: list[Any] = []
+        for field in updatable:
+            if field in updates:
+                new_val = updates[field]
+                if new_val != old[field]:
+                    changed.add(field)
+                set_clauses.append(f"{field} = ?")
+                params.append(new_val)
+
+        if not set_clauses:
+            db.rollback()
+            return old, set()  # nothing to update
+
+        # Always bump updated_at
+        now = datetime.now(timezone.utc).isoformat()
+        set_clauses.append("updated_at = ?")
+        params.append(now)
+        params.append(memory_id)
+
+        db.execute(
+            f"UPDATE memories SET {', '.join(set_clauses)} WHERE id = ?",
+            params,
+        )
+
+        # FTS5 content-sync: delete old → insert new
         tok_old_title = tokenize_for_fts(old["title"])
         tok_old_text = tokenize_for_fts(old["text"])
         db.execute(
@@ -651,32 +686,34 @@ def _update_in_sqlite(memory_id, updates):
             "VALUES ('delete', ?, ?, ?, ?)",
             (memory_id, tok_old_title, tok_old_text, old["tags"]),
         )
-    except Exception as e:
-        logger.warning(f"FTS5 delete for update #{memory_id} failed (non-fatal): {e}")
 
-    # Build new values (merged)
-    new_title = updates.get("title", old["title"])
-    new_text = updates.get("text", old["text"])
-    new_tags = updates.get("tags", old["tags"])
-    tok_new_title = tokenize_for_fts(new_title)
-    tok_new_text = tokenize_for_fts(new_text)
-    db.execute(
-        "INSERT INTO memories_fts(rowid, title, text, tags) VALUES (?, ?, ?, ?)",
-        (memory_id, tok_new_title, tok_new_text, new_tags),
-    )
+        # Build new values (merged)
+        new_title = updates.get("title", old["title"])
+        new_text = updates.get("text", old["text"])
+        new_tags = updates.get("tags", old["tags"])
+        tok_new_title = tokenize_for_fts(new_title)
+        tok_new_text = tokenize_for_fts(new_text)
+        db.execute(
+            "INSERT INTO memories_fts(rowid, title, text, tags) VALUES (?, ?, ?, ?)",
+            (memory_id, tok_new_title, tok_new_text, new_tags),
+        )
 
-    db.commit()
+        db.commit()
 
-    # Re-read full record after update
-    updated_row = db.execute(
-        "SELECT * FROM memories WHERE id = ?", (memory_id,)
-    ).fetchone()
-    db.close()
+        # Re-read full record after update
+        updated_row = db.execute(
+            "SELECT * FROM memories WHERE id = ?", (memory_id,)
+        ).fetchone()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
     return (dict(updated_row) if updated_row else old), changed
 
 
-def _get_stats():
+def _get_stats() -> dict[str, Any]:
     if not os.path.exists(DB_PATH):
         return {
             "total": 0,
@@ -685,39 +722,32 @@ def _get_stats():
             "embedding_loaded": False,
             "reranker_loaded": False,
         }
-    db = _db()
-    total = db.execute("SELECT COUNT(*) as cnt FROM memories").fetchone()["cnt"]
-    latest = db.execute("SELECT title FROM memories ORDER BY id DESC LIMIT 1").fetchone()
-    projects = {}
-    for row in db.execute(
-        "SELECT project, COUNT(*) as cnt FROM memories WHERE project != '' GROUP BY project"
-    ):
-        projects[row["project"]] = row["cnt"]
-    db.close()
+    with closing(_db()) as db:
+        total = db.execute("SELECT COUNT(*) as cnt FROM memories").fetchone()["cnt"]
+        latest = db.execute("SELECT title FROM memories ORDER BY id DESC LIMIT 1").fetchone()
+        projects: dict[str, int] = {}
+        for row in db.execute(
+            "SELECT project, COUNT(*) as cnt FROM memories WHERE project != '' GROUP BY project"
+        ):
+            projects[row["project"]] = row["cnt"]
 
     # Per-model load state — checks whether the ONNX InferenceSession is
     # actually materialized in memory, not just whether the Python wrapper
-    # object exists. The old `models_loaded` field only checked _store is not
-    # None, which lies during the window between warmup-Step-2 (wrapper built)
-    # and the first rerank() call (when the session is lazily created).
+    # object exists.
     embedding_loaded = False
     reranker_loaded = False
     if _store is not None:
         try:
             _p = getattr(_store, "_provider", None)
             embedding_loaded = bool(
-                _p is not None
-                and hasattr(_p, "is_loaded")
-                and _p.is_loaded()
+                _p is not None and hasattr(_p, "is_loaded") and _p.is_loaded()
             )
         except Exception:
             pass
         try:
             _r = getattr(_store, "_reranker", None)
             reranker_loaded = bool(
-                _r is not None
-                and hasattr(_r, "is_loaded")
-                and _r.is_loaded()
+                _r is not None and hasattr(_r, "is_loaded") and _r.is_loaded()
             )
         except Exception:
             pass
@@ -738,12 +768,12 @@ def _get_stats():
         "latest": latest["title"] if latest else None,
         "embedding": emb_name,
         "rerank": rnk_name,
-        "models_loaded": _store is not None,  # 向后兼容：旧含义=store 已构建
-        "embedding_loaded": embedding_loaded,  # 新增：embedding ONNX session 是否实际加载
-        "reranker_loaded": reranker_loaded,    # 新增：reranker ONNX session 是否实际加载
+        "models_loaded": _store is not None,
+        "embedding_loaded": embedding_loaded,
+        "reranker_loaded": reranker_loaded,
         "warmup": _warmup_state,
         "warmup_error": _warmup_error or None,
-        "index_queue_size": _index_queue.qsize(),
+        "index_queue_size": _pending_count(),
         "projects": projects,
         "pid": os.getpid(),
         "uptime_seconds": int(time.monotonic() - _START_TIME),
@@ -751,65 +781,218 @@ def _get_stats():
 
 
 # ──────────────────────────────────────────────────────────────
+# DNS Rebinding protection & query parameter parsing helpers
+# ──────────────────────────────────────────────────────────────
+def _is_loopback_hostname(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    host = hostname.lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_valid_loopback_host_header(host_header: str | None) -> bool:
+    """Validate Host header refers to a loopback host on any valid port."""
+    if not host_header:
+        return False
+    raw = host_header.strip()
+    if not raw or any(ch in raw for ch in (" ", "\t", "/", "\\", "@", "?", "#")):
+        return False
+    try:
+        parsed = urlparse(f"http://{raw}")
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path or parsed.query or parsed.fragment:
+        return False
+    if port is not None and port == 0:
+        return False
+    return _is_loopback_hostname(parsed.hostname)
+
+
+def _is_valid_loopback_origin_header(origin_header: str) -> bool:
+    """Validate Origin header refers to an http(s) loopback origin on any valid port."""
+    raw = origin_header.strip()
+    if not raw or any(ch in raw for ch in (" ", "\t", "\\", "@", "?", "#")):
+        return False
+    try:
+        parsed = urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+    if port is not None and port == 0:
+        return False
+    return _is_loopback_hostname(parsed.hostname)
+
+
+def _parse_str_list_param(qs: dict[str, list[str]], name: str) -> list[str] | None:
+    """Parse list query param accepting JSON arrays, comma-separated values, or repeated params."""
+    if name not in qs:
+        return None
+    raw_values = qs[name]
+    result: list[str] = []
+    for raw in raw_values:
+        val = raw.strip()
+        if not val:
+            continue
+        if val.startswith("["):
+            parsed = json.loads(val)
+            if not isinstance(parsed, list) or not all(isinstance(v, str) for v in parsed):
+                raise ValueError(f"invalid {name}")
+            result.extend(v for v in parsed if v)
+        else:
+            result.extend(part.strip() for part in val.split(",") if part.strip())
+    return result
+
+
+# ──────────────────────────────────────────────────────────────
 # HTTP Handler
 # ──────────────────────────────────────────────────────────────
 class AkariMemHandler(BaseHTTPRequestHandler):
-    def _json(self, data, status=200):
+    def _json(self, data: Any, status: int = 200, *, search_mode: str | None = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        if search_mode:
+            self.send_header("X-AHM-Search-Mode", search_mode)
+            if search_mode == "fts-fallback":
+                self.send_header("X-AHM-Degraded", "vector-unavailable")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        host_header = self.headers.get("Host")
+        origin_header = self.headers.get("Origin")
+        if not _is_valid_loopback_host_header(host_header):
+            self.send_error(403, "Forbidden Host header")
+            return False
+        if origin_header is not None and not _is_valid_loopback_origin_header(origin_header):
+            self.send_error(403, "Forbidden Origin header")
+            return False
+        return True
+
+    def _body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", 0))
+        if length < 0:
+            raise ValueError("Invalid Content-Length")
+        value = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        if not isinstance(value, dict):
+            raise ValueError("Expected JSON object")
+        return value
+
+    def do_GET(self) -> None:
         _touch_request()
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         path = parsed.path.rstrip("/") or "/"
 
+        limit = 10 if path == "/list" else 5
+        if path in ("/list", "/search", "/deep"):
+            try:
+                limit = int(qs.get("limit", [limit])[0])
+                if not 1 <= limit <= 2**63 - 1:
+                    raise ValueError
+            except ValueError:
+                self._json({"error": "invalid limit"}, 400)
+                return
+
         try:
             if path == "/health":
                 stats = _get_stats()
-                self._json({
-                    "status": "ok",
-                    "total": stats["total"],
-                    "warmup": stats["warmup"],
-                    "models_loaded": stats["models_loaded"],          # 向后兼容
-                    "embedding_loaded": stats["embedding_loaded"],    # 新增：embedding ONNX session 实际加载状态
-                    "reranker_loaded": stats["reranker_loaded"],      # 新增：reranker ONNX session 实际加载状态
-                })
+                self._json(
+                    {
+                        "status": "ok",
+                        "total": stats["total"],
+                        "warmup": stats["warmup"],
+                        "models_loaded": stats["models_loaded"],
+                        "embedding_loaded": stats["embedding_loaded"],
+                        "reranker_loaded": stats["reranker_loaded"],
+                    }
+                )
 
             elif path == "/list":
-                limit = int(qs.get("limit", [10])[0])
                 self._json(_list_recent(limit))
 
             elif path == "/search":
                 q = qs.get("q", [""])[0]
-                limit = int(qs.get("limit", [5])[0])
-                project = qs.get("project", [""])[0] or None
-                tags = qs.get("tags", [""])[0] or None
-                if not q:
-                    self._json({"error": "missing ?q= parameter"}, 400)
-                    return
-                self._json(_quick_search(q, limit, project=project, tags=tags))
-
-            elif path == "/deep":
-                q = qs.get("q", [""])[0]
-                limit = int(qs.get("limit", [5])[0])
                 project = qs.get("project", [""])[0] or None
                 tags = qs.get("tags", [""])[0] or None
                 if not q:
                     self._json({"error": "missing ?q= parameter"}, 400)
                     return
                 try:
+                    projects = _parse_str_list_param(qs, "projects")
+                    exclude_projects = _parse_str_list_param(qs, "exclude_projects")
+                except (ValueError, json.JSONDecodeError):
+                    self._json({"error": "invalid project filter"}, 400)
+                    return
+                self._json(
+                    _quick_search(
+                        q,
+                        limit,
+                        project=project,
+                        tags=tags,
+                        projects=projects,
+                        exclude_projects=exclude_projects,
+                    )
+                )
+
+            elif path == "/deep":
+                q = qs.get("q", [""])[0]
+                project = qs.get("project", [""])[0] or None
+                tags = qs.get("tags", [""])[0] or None
+                if not q:
+                    self._json({"error": "missing ?q= parameter"}, 400)
+                    return
+                try:
+                    projects = _parse_str_list_param(qs, "projects")
+                    exclude_projects = _parse_str_list_param(qs, "exclude_projects")
+                except (ValueError, json.JSONDecodeError):
+                    self._json({"error": "invalid project filter"}, 400)
+                    return
+                try:
                     _unload_mgr.touch()
                 except Exception:
                     pass
-                # 串行化深度搜索 (一次只一个 ONNX 推理, 防爆 VRAM)
+                # 串行化深度搜索 (一次只一个推理, 防爆 VRAM)
                 with _deep_search_lock:
-                    results = get_store().search(q, limit, project=project, tags=tags)
-                self._json(results)
+                    try:
+                        results = get_store().deep_search(
+                            q,
+                            limit,
+                            project=project,
+                            tags=tags,
+                            projects=projects,
+                            exclude_projects=exclude_projects,
+                        )
+                        mode = "hybrid"
+                    except Exception:
+                        logger.exception("Vector search unavailable, falling back to FTS")
+                        results = _quick_search(
+                            q,
+                            limit,
+                            project=project,
+                            tags=tags,
+                            projects=projects,
+                            exclude_projects=exclude_projects,
+                        )
+                        mode = "fts-fallback"
+                self._json(results, search_mode=mode)
 
             elif path == "/memory":
                 try:
@@ -817,7 +1000,7 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     self._json({"error": "invalid id"}, 400)
                     return
-                if not mid:
+                if not 1 <= mid <= 2**63 - 1:
                     self._json({"error": "missing ?id= parameter"}, 400)
                     return
                 rec = _get_memory(mid)
@@ -830,47 +1013,96 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                 self._json(_get_stats())
 
             else:
-                self._json({
-                    "error": "not found",
-                    "endpoints": [
-                        "/health", "/list", "/search", "/deep",
-                        "/memory", "/stats",
-                    ],
-                }, 404)
+                self._json(
+                    {
+                        "error": "not found",
+                        "endpoints": [
+                            "/health",
+                            "/list",
+                            "/search",
+                            "/deep",
+                            "/embed",
+                            "/memory",
+                            "/stats",
+                        ],
+                    },
+                    404,
+                )
         except Exception as e:
             logger.exception(f"GET {path}: {e}")
             self._json({"error": str(e)}, 500)
 
-    def do_POST(self):
+    def do_POST(self) -> None:
         _touch_request()
         path = urlparse(self.path).path.rstrip("/") or "/"
         try:
-            if path == "/save":
-                length = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if path == "/embed":
+                try:
+                    _unload_mgr.touch()
+                except Exception:
+                    pass
+                try:
+                    body = self._body()
+                except (ValueError, OverflowError):
+                    self._json({"error": "invalid JSON object"}, 400)
+                    return
+                if (
+                    not isinstance(body.get("model"), str)
+                    or not isinstance(body.get("texts"), list)
+                    or not all(isinstance(t, str) for t in body["texts"])
+                ):
+                    self._json({"error": "invalid embedding request"}, 400)
+                    return
+                with _deep_search_lock:
+                    store = get_store()
+                    if body["model"] != store._provider.model_name:
+                        self._json(
+                            {
+                                "error": "incompatible model",
+                                "requested": body["model"],
+                                "active": store._provider.model_name,
+                            },
+                            409,
+                        )
+                        return
+                    vectors = store._provider.embed(body["texts"]) if body["texts"] else []
+                self._json(vectors)
+
+            elif path == "/save":
+                try:
+                    body = self._body()
+                except (ValueError, OverflowError):
+                    self._json({"error": "invalid JSON object"}, 400)
+                    return
                 title = body.get("title", "")
                 text = body.get("text", "")
                 tags = body.get("tags", "")
                 project = body.get("project", "")
                 source = body.get("source", "api")
-                if not title or not text:
+                if (
+                    not all(isinstance(v, str) for v in (title, text, tags, project, source))
+                    or not title
+                    or not text
+                ):
                     self._json({"error": "title and text required"}, 400)
                     return
-                # Fast path: SQLite + FTS5 同步落盘
+                # Fast path: SQLite + FTS5 同步落盘 (trigger 写入 pending)
                 mem_id = _save_to_sqlite(title, text, tags, project, source)
-                # 异步排队 ChromaDB 索引
+                # 唤醒后台 ChromaDB 刷盘线程
                 try:
                     _unload_mgr.touch()
                 except Exception:
                     pass
-                _index_queue.put((mem_id, title, text, tags, project, source))
-                self._json({
-                    "id": mem_id,
-                    "title": title,
-                    "queued": True,
-                    "pending_index": _index_queue.qsize(),
-                    "warmup": _warmup_state,
-                })
+                _index_queue.set()
+                self._json(
+                    {
+                        "id": mem_id,
+                        "title": title,
+                        "queued": True,
+                        "pending_index": _pending_count(),
+                        "warmup": _warmup_state,
+                    }
+                )
 
             elif path == "/shutdown":
                 logger.info("Shutdown requested via HTTP")
@@ -886,31 +1118,34 @@ class AkariMemHandler(BaseHTTPRequestHandler):
             logger.exception(f"POST {path}: {e}")
             self._json({"error": str(e)}, 500)
 
-    def do_PUT(self):
+    def do_PUT(self) -> None:
         _touch_request()
         path = urlparse(self.path).path.rstrip("/") or "/"
         try:
             if path == "/update":
-                length = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                try:
+                    body = self._body()
+                except (ValueError, OverflowError):
+                    self._json({"error": "invalid JSON object"}, 400)
+                    return
                 try:
                     mid = int(body.get("id", 0))
                 except (ValueError, TypeError):
                     self._json({"error": "invalid id"}, 400)
                     return
-                if not mid:
+                if not 1 <= mid <= 2**63 - 1:
                     self._json({"error": "id is required in body"}, 400)
                     return
                 # Extract updatable fields (only those present in body)
-                updates = {}
+                updates: dict[str, Any] = {}
                 for field in ("title", "text", "tags", "project"):
                     if field in body:
                         updates[field] = body[field]
-                if not updates:
+                if not updates or not all(isinstance(v, str) for v in updates.values()):
                     self._json({"error": "no updatable fields provided"}, 400)
                     return
                 result, changed = _update_in_sqlite(mid, updates)
-                if result is None:
+                if result is None or changed is None:
                     self._json({"error": "not found", "id": mid}, 404)
                     return
                 # Chroma stores searchable document metadata too; project/tags updates
@@ -921,27 +1156,24 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                         _unload_mgr.touch()
                     except Exception:
                         pass
-                    _index_queue.put((
-                        mid,
-                        result["title"], result["text"],
-                        result["tags"], result["project"],
-                        result.get("source", "api"),
-                    ))
-                self._json({
-                    "updated": True,
-                    "id": mid,
-                    "changed_fields": sorted(changed),
-                    "reindex_queued": needs_reindex,
-                    "record": result,
-                    "warmup": _warmup_state,
-                })
+                    _index_queue.set()
+                self._json(
+                    {
+                        "updated": True,
+                        "id": mid,
+                        "changed_fields": sorted(changed),
+                        "reindex_queued": needs_reindex,
+                        "record": result,
+                        "warmup": _warmup_state,
+                    }
+                )
             else:
                 self._json({"error": "not found"}, 404)
         except Exception as e:
             logger.exception(f"PUT {path}: {e}")
             self._json({"error": str(e)}, 500)
 
-    def do_DELETE(self):
+    def do_DELETE(self) -> None:
         _touch_request()
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
@@ -953,7 +1185,7 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     self._json({"error": "invalid id"}, 400)
                     return
-                if not mid:
+                if not 1 <= mid <= 2**63 - 1:
                     self._json({"error": "missing ?id= parameter"}, 400)
                     return
                 ok = _delete_full(mid)
@@ -964,7 +1196,7 @@ class AkariMemHandler(BaseHTTPRequestHandler):
             logger.exception(f"DELETE {path}: {e}")
             self._json({"error": str(e)}, 500)
 
-    def log_message(self, fmt, *args):
+    def log_message(self, fmt: str, *args: Any) -> None:
         # 避免给 stderr 写太多 (DETACHED_PROCESS 下 stderr 重定向到文件)
         try:
             logger.info(f"{self.client_address[0]} {fmt % args}")
@@ -976,10 +1208,10 @@ class AkariMemHandler(BaseHTTPRequestHandler):
 # Daemon lifecycle
 # ──────────────────────────────────────────────────────────────
 _START_TIME = time.monotonic()
-_httpd: "HTTPServer | None" = None
+_httpd: ThreadingHTTPServer | None = None
 
 
-def _self_shutdown_watchdog():
+def _self_shutdown_watchdog() -> None:
     """如果 idle_shutdown_seconds 内无请求，daemon 自我退出释放资源。"""
     if DAEMON_IDLE_SHUTDOWN <= 0:
         return
@@ -1003,13 +1235,14 @@ def _self_shutdown_watchdog():
             return
 
 
-def _graceful_shutdown():
+def _graceful_shutdown() -> None:
     """优雅停机: shutdown HTTP server → 清理 pidfile → exit。"""
     global _httpd
     try:
         # 停 index worker
         try:
-            _index_queue.put(None)
+            _index_stop.set()
+            _index_queue.set()
         except Exception:
             pass
         # 停 idle-unload watchdog
@@ -1032,11 +1265,10 @@ def _graceful_shutdown():
     os._exit(0)
 
 
-def _check_port_available(host, port) -> bool:
+def _check_port_available(host: str, port: int) -> bool:
     """快速检查端口是否被占用。返回 True 表示可用。"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        # Windows 上 SO_EXCLUSIVEADDRUSE 防止 SO_REUSEADDR 滥用
         sock.bind((host, port))
         sock.close()
         return True
@@ -1044,16 +1276,20 @@ def _check_port_available(host, port) -> bool:
         return False
 
 
-def _write_pidfile(port):
+def _write_pidfile(port: int) -> None:
     try:
+        os.makedirs(DATA_DIR, exist_ok=True)
         with open(PIDFILE, "w", encoding="utf-8") as f:
             f.write(f"{os.getpid()}\n{port}\n{int(time.time())}\n")
     except Exception:
         pass
 
 
-def main():
+def main() -> None:
     global _httpd
+
+    if "--daemon" in sys.argv:
+        _redirect_daemon_stdio(DATA_DIR)
 
     port = DAEMON_PORT
     if "--port" in sys.argv:
@@ -1068,14 +1304,22 @@ def main():
         sys.exit(0)
 
     try:
-        _httpd = HTTPServer((DAEMON_HOST, port), AkariMemHandler)
+        _httpd = ThreadingHTTPServer((DAEMON_HOST, port), AkariMemHandler)
     except OSError as e:
         # 二次校验 (race: 别人在两次 check 之间抢占了 port)
-        logger.info(f"Failed to bind {DAEMON_HOST}:{port}: {e}. Another daemon won the race.")
+        logger.info(
+            f"Failed to bind {DAEMON_HOST}:{port}: {e}. Another daemon won the race."
+        )
         sys.exit(0)
 
+    MemoryStore.init_sqlite(DB_PATH)
+    if _pending_count():
+        _index_queue.set()
+
     _write_pidfile(port)
-    logger.info(f"akari-mem daemon started on http://{DAEMON_HOST}:{port} (pid={os.getpid()})")
+    logger.info(
+        f"akari-mem daemon started on http://{DAEMON_HOST}:{port} (pid={os.getpid()})"
+    )
     logger.info(
         f"  config: embedding.mode={_emb_mode}, rerank.mode={_rnk_mode}, "
         f"idle_unload={_iu_enabled} ({_iu_timeout:.0f}s), "
@@ -1095,12 +1339,15 @@ def main():
             daemon=True,
             name="self-shutdown",
         ).start()
-        logger.info(f"Self-shutdown watchdog: idle_timeout={DAEMON_IDLE_SHUTDOWN:.0f}s")
+        logger.info(
+            f"Self-shutdown watchdog: idle_timeout={DAEMON_IDLE_SHUTDOWN:.0f}s"
+        )
 
     # 注册 SIGTERM/SIGINT 处理
-    def _on_signal(signum, frame):
+    def _on_signal(signum: int, frame: Any) -> None:
         logger.info(f"Received signal {signum}, shutting down")
         threading.Thread(target=_graceful_shutdown, daemon=True).start()
+
     try:
         signal.signal(signal.SIGTERM, _on_signal)
     except Exception:

@@ -1,0 +1,546 @@
+"""Hardening tests for akari_mem.store and akari_mem.api_server."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import sqlite3
+import threading
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import akari_mem.api_server as api_server
+from akari_mem.embeddings import EmbeddingProvider
+from akari_mem.store import MemoryStore
+
+
+class FakeEmbeddingProvider(EmbeddingProvider):
+    """Deterministic lightweight embedding provider for unit/integration tests."""
+
+    def __init__(self, model_name: str = "test/fake-embed-v1") -> None:
+        self._model_name = model_name
+        self.fail_embed = False
+        self.loaded = True
+        self.unload_calls = 0
+
+    @property
+    def dimension(self) -> int:
+        return 4
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    def is_loaded(self) -> bool:
+        return self.loaded
+
+    def unload(self) -> None:
+        self.loaded = False
+        self.unload_calls += 1
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        if self.fail_embed:
+            raise RuntimeError("embedding provider unavailable")
+        self.loaded = True
+        vectors: list[list[float]] = []
+        for text in texts:
+            low = text.lower()
+            v = [
+                1.0 + low.count("alpha") + low.count("vector") + low.count("quantum"),
+                1.0 + low.count("beta") + low.count("tag") + low.count("foo"),
+                1.0 + low.count("gamma") + low.count("sqlite") + low.count("outbox"),
+                1.0 + (len(low) % 7) * 0.1,
+            ]
+            norm = sum(x * x for x in v) ** 0.5
+            vectors.append([x / norm for x in v])
+        return vectors
+
+
+class FailingReranker:
+    """Reranker stub that fails to verify graceful RRF fallback."""
+
+    model_name = "test/failing-reranker"
+
+    def _resolve_device(self) -> str:
+        return "cpu"
+
+    def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
+        raise RuntimeError("reranker exploded")
+
+
+class DeviceSpyReranker:
+    """Reranker stub that records candidate pool size for a given device."""
+
+    model_name = "test/spy-reranker"
+
+    def __init__(self, device: str) -> None:
+        self._device = device
+        self.seen_counts: list[int] = []
+
+    def _resolve_device(self) -> str:
+        return self._device
+
+    def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
+        self.seen_counts.append(len(documents))
+        return documents[:top_k]
+
+
+def _start_test_server(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    provider: FakeEmbeddingProvider | None = None,
+) -> tuple[ThreadingHTTPServer, threading.Thread, MemoryStore, FakeEmbeddingProvider, int]:
+    """Spin up an isolated ThreadingHTTPServer bound to an arbitrary loopback port."""
+    emb = provider or FakeEmbeddingProvider()
+    store = MemoryStore(data_dir=str(tmp_path), embedding_provider=emb, reranker=None)
+    monkeypatch.setattr(api_server, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(api_server, "DB_PATH", store.db_path)
+    monkeypatch.setattr(api_server, "_store", store)
+    monkeypatch.setattr(api_server, "_warmup_state", "ready")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), api_server.AkariMemHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, store, emb, port
+
+
+def _http_request(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], Any]:
+    """Send a raw HTTP request with customizable Host/Origin headers."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        req_headers: dict[str, str] = {}
+        payload: bytes | None = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            req_headers["Content-Type"] = "application/json"
+        if headers:
+            req_headers.update(headers)
+        skip_host = any(k.lower() == "host" for k in req_headers)
+        conn.putrequest(method, path, skip_host=skip_host)
+        for k, v in req_headers.items():
+            conn.putheader(k, v)
+        if payload is not None:
+            conn.putheader("Content-Length", str(len(payload)))
+        conn.endheaders(payload)
+        resp = conn.getresponse()
+        raw = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        try:
+            parsed = json.loads(raw.decode("utf-8")) if raw else None
+        except Exception:
+            parsed = raw.decode("utf-8", errors="replace")
+        return resp.status, resp_headers, parsed
+    finally:
+        conn.close()
+
+
+def test_pending_outbox_persists_and_flushes_to_chroma(tmp_path: Path) -> None:
+    emb = FakeEmbeddingProvider()
+    store = MemoryStore(data_dir=str(tmp_path), embedding_provider=emb)
+
+    # Save to SQLite only: pending outbox should record revision=1 and Chroma stays empty.
+    id1 = store.save_sqlite_only("Outbox Alpha", "SQLite outbox persistence alpha", tags="outbox", project="p1")
+    id2 = store.save_sqlite_only("Outbox Beta", "SQLite outbox persistence beta", tags="outbox", project="p1")
+    id3 = store.save_sqlite_only("Outbox Gamma", "SQLite outbox persistence gamma", tags="outbox", project="p1")
+
+    assert store._collection.count() == 0
+
+    conn = sqlite3.connect(store.db_path)
+    rows = conn.execute("SELECT id, revision FROM pending ORDER BY id").fetchall()
+    assert rows == [(id1, 1), (id2, 1), (id3, 1)]
+
+    # Updating a row in SQLite must bump its integer revision via UPDATE trigger.
+    conn.execute("UPDATE memories SET title = ? WHERE id = ?", ("Outbox Alpha v2", id1))
+    conn.commit()
+    rev_after_update = conn.execute("SELECT revision FROM pending WHERE id = ?", (id1,)).fetchone()[0]
+    assert isinstance(rev_after_update, int)
+    assert rev_after_update == 2
+    conn.close()
+
+    # Conditional revision check: simulate concurrent update during flush_index().
+    original_add = store._collection.add
+    bumped_once = {"done": False}
+
+    def add_with_concurrent_update(*args: Any, **kwargs: Any) -> Any:
+        result = original_add(*args, **kwargs)
+        if not bumped_once["done"]:
+            bumped_once["done"] = True
+            c2 = sqlite3.connect(store.db_path)
+            c2.execute("UPDATE memories SET title = ? WHERE id = ?", ("Outbox Alpha v3", id1))
+            c2.commit()
+            c2.close()
+        return result
+
+    store._collection.add = add_with_concurrent_update  # type: ignore[method-assign]
+    flushed = store.flush_index(batch_size=2)
+    store._collection.add = original_add  # type: ignore[method-assign]
+
+    assert flushed >= 3
+    assert store._collection.count() == 3
+
+    conn = sqlite3.connect(store.db_path)
+    remaining = conn.execute("SELECT id, revision FROM pending").fetchall()
+    assert remaining == []
+
+    # Verify latest version (v3) made it to Chroma, not stale v2.
+    chroma_doc = store._collection.get(ids=[f"mem_{id1}"])
+    assert chroma_doc["documents"] and "Outbox Alpha v3" in chroma_doc["documents"][0]
+
+    # Deleting in SQLite must enqueue a tombstone via DELETE trigger and flush deletes Chroma.
+    conn.execute("DELETE FROM memories WHERE id = ?", (id2,))
+    conn.commit()
+    tombstone = conn.execute("SELECT id, revision FROM pending WHERE id = ?", (id2,)).fetchall()
+    assert len(tombstone) == 1
+    conn.close()
+
+    flushed_del = store.flush_index(batch_size=2)
+    assert flushed_del == 1
+    assert store._collection.count() == 2
+    assert store._collection.get(ids=[f"mem_{id2}"])["ids"] == []
+
+
+def test_tags_filter_exact_case_insensitive_and_no_cross_project_leak(tmp_path: Path) -> None:
+    emb = FakeEmbeddingProvider()
+    store = MemoryStore(data_dir=str(tmp_path), embedding_provider=emb)
+
+    m_exact = store.save("Exact Tag", "quantum vector alpha payload", tags="foo_bar,MixedCase_Tag", project="proj_a")
+    m_like_trap = store.save("Like Trap", "quantum vector alpha payload", tags="fooXbar", project="proj_a")
+    m_other_proj = store.save("Other Project", "quantum vector alpha payload", tags="foo_bar", project="proj_b")
+
+    # 1) Underscore in tags must NOT behave as SQL LIKE single-char wildcard.
+    res_under = store.deep_search("quantum vector alpha", limit=10, tags="foo_bar", project="proj_a")
+    assert [r["id"] for r in res_under] == [m_exact]
+    assert m_like_trap not in [r["id"] for r in res_under]
+
+    # 2) Case-insensitive match via instr(lower(tags), lower(?)) > 0.
+    res_ci = store.deep_search("quantum vector alpha", limit=10, tags="mixedcase_tag", project="proj_a")
+    assert [r["id"] for r in res_ci] == [m_exact]
+
+    # 3) Non-matching tag in proj_a must return empty — NEVER leak proj_b or fall back unfiltered.
+    res_none = store.deep_search("quantum vector alpha", limit=10, tags="no_such_tag", project="proj_a")
+    assert res_none == []
+
+    # 4) projects and exclude_projects filtering.
+    res_only_a = store.deep_search("quantum vector alpha", limit=10, projects=["proj_a"])
+    assert {r["id"] for r in res_only_a} == {m_exact, m_like_trap}
+    assert m_other_proj not in {r["id"] for r in res_only_a}
+
+    res_excl_b = store.deep_search("quantum vector alpha", limit=10, exclude_projects=["proj_b"])
+    assert {r["id"] for r in res_excl_b} == {m_exact, m_like_trap}
+
+    # 5) Stale pending item must be excluded from vector hits when project/tags changed in SQLite.
+    conn = sqlite3.connect(store.db_path)
+    conn.execute("UPDATE memories SET project = ?, tags = ? WHERE id = ?", ("proj_b", "changed", m_exact))
+    conn.commit()
+    conn.close()
+    res_after_stale = store.deep_search("quantum vector alpha", limit=10, project="proj_a", tags="foo_bar")
+    assert m_exact not in [r["id"] for r in res_after_stale]
+
+
+def test_deep_search_reranker_fallback_and_adaptive_fetch_k(tmp_path: Path) -> None:
+    emb = FakeEmbeddingProvider()
+    store = MemoryStore(data_dir=str(tmp_path / "rrf"), embedding_provider=emb, reranker=FailingReranker())
+    mid = store.save("RRF Fallback", "quantum vector alpha rerank failure test", tags="rrf", project="p1")
+
+    results = store.deep_search("quantum vector alpha", limit=5)
+    assert [r["id"] for r in results] == [mid]
+    assert "rrf_score" in results[0]
+
+    # Verify MPS/CUDA adaptive fetch_k (max(limit*5, 25)) vs CPU (max(limit*3, 15)) is preserved.
+    mps_spy = DeviceSpyReranker("mps")
+    cpu_spy = DeviceSpyReranker("cpu")
+    store_mps = MemoryStore(data_dir=str(tmp_path / "mps"), embedding_provider=emb, reranker=mps_spy)
+    store_cpu = MemoryStore(data_dir=str(tmp_path / "cpu"), embedding_provider=emb, reranker=cpu_spy)
+    for i in range(30):
+        store_mps.save(f"Doc {i}", f"quantum alpha item {i}", project="p1")
+        store_cpu.save(f"Doc {i}", f"quantum alpha item {i}", project="p1")
+
+    store_mps.deep_search("quantum alpha", limit=5)
+    store_cpu.deep_search("quantum alpha", limit=5)
+    assert mps_spy.seen_counts[-1] >= 25
+    assert cpu_spy.seen_counts[-1] <= 20
+
+
+def test_delete_rolls_back_and_reraises_on_fts5_error(tmp_path: Path) -> None:
+    emb = FakeEmbeddingProvider()
+    store = MemoryStore(data_dir=str(tmp_path), embedding_provider=emb)
+    mid = store.save("Keep Me", "important content that must not be orphaned", project="p1")
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise sqlite3.OperationalError("simulated FTS5 corruption")
+
+    store._fts_delete = boom  # type: ignore[method-assign]
+    with pytest.raises(sqlite3.OperationalError, match="simulated FTS5 corruption"):
+        store.delete(mid)
+
+    # Row must still exist in SQLite because transaction rolled back.
+    assert store.get(mid) is not None
+
+
+def test_reader_query_only_and_multithreaded_reads(tmp_path: Path) -> None:
+    emb = FakeEmbeddingProvider()
+    store = MemoryStore(data_dir=str(tmp_path), embedding_provider=emb)
+    mid = store.save("Concurrent Read", "multi-threaded reader verification", project="p1")
+
+    # _reader() must enforce PRAGMA query_only=ON.
+    with pytest.raises(sqlite3.OperationalError):
+        store._reader().execute("DELETE FROM memories WHERE id = ?", (mid,))
+
+    def read_in_worker(_: int) -> tuple[int, int]:
+        conn = store._reader()
+        row = conn.execute("SELECT id FROM memories WHERE id = ?", (mid,)).fetchone()
+        return id(conn), int(row["id"])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(read_in_worker, range(8)))
+
+    assert all(found_id == mid for _, found_id in results)
+
+
+def test_deep_search_returns_degraded_headers_when_vector_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server, thread, store, emb, port = _start_test_server(monkeypatch, tmp_path)
+    try:
+        mid = store.save("Vector Resilience", "quantum fallback test document", tags="resilience", project="core")
+
+        # 1) POST /embed works with matching active model.
+        status, _, body = _http_request(
+            port,
+            "POST",
+            "/embed",
+            body={"model": emb.model_name, "texts": ["quantum fallback"]},
+        )
+        assert status == 200
+        assert isinstance(body, list)
+        assert len(body) == 1
+        assert len(body[0]) == emb.dimension
+
+        # 2) Normal hybrid /deep sets X-AHM-Search-Mode: hybrid and no degraded header.
+        status, headers, results = _http_request(port, "GET", "/deep?q=quantum&limit=5")
+        assert status == 200
+        assert headers.get("x-ahm-search-mode") == "hybrid"
+        assert "x-ahm-degraded" not in headers
+        assert [r["id"] for r in results] == [mid]
+
+        # 3) When vector fails, /deep falls back to FTS with degraded headers.
+        emb.fail_embed = True
+        status, headers, results = _http_request(port, "GET", "/deep?q=quantum&limit=5")
+        assert status == 200
+        assert headers.get("x-ahm-search-mode") == "fts-fallback"
+        assert headers.get("x-ahm-degraded") == "vector-unavailable"
+        assert [r["id"] for r in results] == [mid]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_embed_returns_409_on_model_mismatch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    server, thread, _store, _emb, port = _start_test_server(monkeypatch, tmp_path)
+    try:
+        status, _, body = _http_request(
+            port,
+            "POST",
+            "/embed",
+            body={"model": "other/wrong-model", "texts": ["hello"]},
+        )
+        assert status == 409
+        assert "error" in body
+
+        # Invalid body shape returns 400.
+        status_bad, _, _ = _http_request(port, "POST", "/embed", body={"model": 123, "texts": "not-a-list"})
+        assert status_bad == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_deep_endpoint_exclude_projects(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    server, thread, store, emb, port = _start_test_server(monkeypatch, tmp_path)
+    try:
+        id_a = store.save("Alpha Doc", "shared keyword nebula", project="alpha")
+        id_b = store.save("Beta Doc", "shared keyword nebula", project="beta")
+        id_g = store.save("Gamma Doc", "shared keyword nebula", project="gamma")
+
+        # Comma-separated exclude_projects in normal hybrid mode.
+        status, headers, results = _http_request(port, "GET", "/deep?q=nebula&limit=10&exclude_projects=beta")
+        assert status == 200
+        assert headers.get("x-ahm-search-mode") == "hybrid"
+        assert {r["id"] for r in results} == {id_a, id_g}
+        assert id_b not in {r["id"] for r in results}
+
+        # JSON array exclude_projects in degraded FTS fallback mode.
+        emb.fail_embed = True
+        qs = urllib.parse.urlencode({"q": "nebula", "limit": 10, "exclude_projects": json.dumps(["beta", "gamma"])})
+        status, headers, results = _http_request(port, "GET", f"/deep?{qs}")
+        assert status == 200
+        assert headers.get("x-ahm-search-mode") == "fts-fallback"
+        assert [r["id"] for r in results] == [id_a]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_loopback_host_and_origin_check_with_arbitrary_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server, thread, _store, _emb, port = _start_test_server(monkeypatch, tmp_path)
+    try:
+        assert port != 37801  # Ephemeral arbitrary port
+
+        # Arbitrary loopback ports must be allowed for 127.0.0.1, localhost, and [::1].
+        for valid_host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}", "localhost"):
+            status, _, _ = _http_request(port, "GET", "/health", headers={"Host": valid_host})
+            assert status == 200, f"Expected 200 for Host={valid_host}, got {status}"
+
+        # Loopback Origin on arbitrary port allowed.
+        status, _, _ = _http_request(
+            port,
+            "GET",
+            "/health",
+            headers={"Host": f"127.0.0.1:{port}", "Origin": f"http://localhost:{port}"},
+        )
+        assert status == 200
+
+        # DNS Rebinding / cross-origin attacks MUST be rejected with 403.
+        for bad_host in (f"evil.com:{port}", "127.0.0.1.evil.com:37801", "attacker.local"):
+            status, _, _ = _http_request(port, "GET", "/health", headers={"Host": bad_host})
+            assert status == 403, f"Expected 403 for Host={bad_host}, got {status}"
+
+        for bad_origin in ("https://evil.com", f"http://evil.com:{port}", "null"):
+            status, _, _ = _http_request(
+                port,
+                "GET",
+                "/health",
+                headers={"Host": f"127.0.0.1:{port}", "Origin": bad_origin},
+            )
+            assert status == 403, f"Expected 403 for Origin={bad_origin}, got {status}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_idle_unload_manager_lock_safety_and_recheck() -> None:
+    provider = FakeEmbeddingProvider()
+    mgr = api_server.IdleUnloadManager(idle_timeout_seconds=0.05, check_interval=0.02)
+    mgr.register("embedding", lambda: provider)
+    mgr.touch()
+
+    # Wait until idle_timeout has elapsed.
+    time.sleep(0.08)
+
+    # Hold _deep_search_lock (simulating an in-flight /deep request) while watchdog tries to unload.
+    unload_thread = threading.Thread(target=mgr._check_once)
+    with api_server._deep_search_lock:
+        unload_thread.start()
+        time.sleep(0.03)
+        # Watchdog must be blocked on _deep_search_lock, so provider is NOT unloaded yet.
+        assert provider.loaded is True
+        assert provider.unload_calls == 0
+        # In-flight request touches activity before releasing lock.
+        mgr.touch()
+
+    unload_thread.join(timeout=2)
+    # After acquiring lock, watchdog re-checked _last_activity and skipped unload!
+    assert provider.loaded is True
+    assert provider.unload_calls == 0
+
+    # Now let it truly go idle without any touch — unload must proceed under lock.
+    time.sleep(0.08)
+    mgr._check_once()
+    assert provider.loaded is False
+    assert provider.unload_calls == 1
+
+
+def test_event_based_index_queue_and_daemon_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert isinstance(api_server._index_queue, threading.Event)
+    assert api_server.DAEMON_PORT == 37801
+    assert api_server._stdio_redirected is False
+
+    # Verify _background_warmup() calls _unload_mgr.touch() after finishing.
+    touched = threading.Event()
+
+    class _SpyUnloadMgr:
+        def touch(self) -> None:
+            touched.set()
+
+    emb = FakeEmbeddingProvider()
+    monkeypatch.setattr(api_server, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(api_server, "_store", None)
+    monkeypatch.setattr(api_server, "_unload_mgr", _SpyUnloadMgr())
+    monkeypatch.setattr("akari_mem.embeddings.create_provider", lambda _cfg: emb)
+    monkeypatch.setattr("akari_mem.rerank.create_reranker", lambda _cfg: None)
+    monkeypatch.setattr(api_server.time, "sleep", lambda _s: None)
+
+    api_server._background_warmup()
+    assert api_server._warmup_state == "ready"
+    assert touched.is_set()
+
+
+def test_http_save_update_delete_signal_pending_outbox(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server, thread, store, _emb, port = _start_test_server(monkeypatch, tmp_path)
+    evt = threading.Event()
+    monkeypatch.setattr(api_server, "_index_queue", evt)
+    try:
+        # POST /save persists to SQLite, records pending outbox, and signals Event.
+        status, _, body = _http_request(
+            port,
+            "POST",
+            "/save",
+            body={"title": "HTTP Outbox", "text": "event-driven chroma sync", "tags": "api_test", "project": "p1"},
+        )
+        assert status == 200
+        mid = body["id"]
+        assert body["pending_index"] == 1
+        assert evt.is_set()
+
+        assert store.flush_index() == 1
+        assert store._collection.count() == 1
+
+        # PUT /update updates SQLite + bumps pending outbox + signals Event.
+        evt.clear()
+        status, _, upd = _http_request(
+            port,
+            "PUT",
+            "/update",
+            body={"id": mid, "tags": "api_test,updated"},
+        )
+        assert status == 200
+        assert upd["reindex_queued"] is True
+        assert evt.is_set()
+        assert store.flush_index() == 1
+
+        # DELETE /delete removes from SQLite + queues tombstone + signals Event.
+        evt.clear()
+        status, _, dele = _http_request(port, "DELETE", f"/delete?id={mid}")
+        assert status == 200
+        assert dele["deleted"] is True
+        assert evt.is_set()
+        assert store.flush_index() == 1
+        assert store._collection.count() == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
