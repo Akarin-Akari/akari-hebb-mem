@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import json
+import math
 import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from hebb.integrations.antigravity.akari_mem import normalize_akari_record, search_akari_mem
+import pytest
+
+from hebb.integrations.antigravity.akari_mem import (
+    _resolve_adapter_settings,
+    normalize_akari_record,
+    search_akari_mem,
+)
 from hebb.integrations.antigravity.hooks import (
     _format_memory_injection,
     _merge_federated_candidates,
@@ -108,7 +116,8 @@ def test_akari_direct_deep_sidecar_without_npz_cache(tmp_path: Path, monkeypatch
 
     assert len(results) == 1
     assert results[0]["memory"]["id"] == "akari:1"
-    assert results[0]["score"] == 0.96
+    assert results[0]["score"] == pytest.approx(1.0 / (1.0 + math.exp(-0.96)))
+    assert 0.0 <= results[0]["score"] <= 1.0
     assert results[0]["source"] == "akari_mem"
     assert not list(tmp_path.rglob("*.npz"))
 
@@ -213,3 +222,106 @@ def test_progressive_disclosure_medium_full_and_long_window() -> None:
     assert "RocketMQ 事务消息采用半消息二阶段提交机制" in long_msg
     assert "id=akari:88" in long_msg
     assert f"truncated: {len(long_text.strip())} chars total" in long_msg
+
+
+def test_negative_rerank_logit_survives_memory_injection() -> None:
+    # A negative raw cross-encoder logit (e.g. -0.3) must sigmoid-map to > 0 so
+    # _format_memory_injection(min_score=0.0, min_raw=0.0) never silently drops it.
+    rec = normalize_akari_record(
+        {
+            "id": 77,
+            "title": "Negative Logit Hit",
+            "text": "Cross-encoder logit -0.3 corresponds to ~0.43 sigmoid relevance",
+            "tags": "rerank",
+            "project": "claude-code-tools",
+            "rerank_score": -0.3,
+        }
+    )
+    assert 0.4 < rec["score"] < 0.45
+    assert rec["relevance_score"] == rec["score"]
+
+    inj = _format_memory_injection([rec], query="Cross-encoder logit", min_score=0.0, min_raw=0.0)
+    assert inj, "Normalized negative-logit hit must not be dropped by _format_memory_injection"
+    sys_msg = inj["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[akari_mem id=akari:77]" in sys_msg
+    assert "Cross-encoder logit -0.3" in sys_msg
+
+
+@pytest.mark.parametrize("disabled_val", ["0", "false", "NO"])
+def test_resolve_adapter_settings_disabled_via_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disabled_val: str
+) -> None:
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", disabled_val)
+    monkeypatch.delenv("AKARI_MEM_URL", raising=False)
+    monkeypatch.delenv("AKARI_MEM_DB_PATH", raising=False)
+
+    enabled, _settings = _resolve_adapter_settings()
+    assert enabled is False
+
+    with patch("hebb.integrations.antigravity.akari_mem.search_knowledge_sidecar") as mock_search:
+        assert search_akari_mem("anything") == []
+    mock_search.assert_not_called()
+
+
+def test_resolve_adapter_settings_hebb_json_overrides_and_env_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "1")
+    monkeypatch.delenv("AKARI_MEM_URL", raising=False)
+    monkeypatch.delenv("AKARI_MEM_DB_PATH", raising=False)
+
+    cfg_path = tmp_path / "hebb.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "akari_mem_enabled": False,
+                "akari_mem_url": "http://127.0.0.1:41234",
+                "akari_mem_db_path": str(tmp_path / "from-json.db"),
+                "excluded_knowledge_projects": ["corp-secret"],
+                "engineering_denylist": [str(tmp_path / "denied")],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    enabled, settings = _resolve_adapter_settings()
+    assert enabled is False
+    assert settings.akari_mem_url == "http://127.0.0.1:41234"
+    assert settings.akari_mem_db_path == str(tmp_path / "from-json.db")
+    assert settings.excluded_knowledge_projects == ["corp-secret"]
+    assert settings.engineering_denylist == [str(tmp_path / "denied")]
+    assert settings.home_dir == tmp_path.resolve()
+
+    # Env vars AKARI_MEM_URL and AKARI_MEM_DB_PATH override hebb.json values.
+    monkeypatch.setenv("AKARI_MEM_URL", "http://127.0.0.1:49999")
+    monkeypatch.setenv("AKARI_MEM_DB_PATH", str(tmp_path / "from-env.db"))
+    _, settings_env = _resolve_adapter_settings()
+    assert settings_env.akari_mem_url == "http://127.0.0.1:49999"
+    assert settings_env.akari_mem_db_path == str(tmp_path / "from-env.db")
+
+
+@pytest.mark.parametrize("bad_json", ["{malformed", "[]", "null", "42", '"just-a-string"'])
+def test_resolve_adapter_settings_malformed_and_nondict_hebb_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_json: str
+) -> None:
+    db_file = tmp_path / "akari-mem.db"
+    _build_temp_akari_db(db_file)
+    (tmp_path / "hebb.json").write_text(bad_json, encoding="utf-8")
+
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "1")
+    monkeypatch.setenv("AKARI_MEM_URL", "http://127.0.0.1:59999")
+    monkeypatch.setenv("AKARI_MEM_DB_PATH", str(db_file))
+
+    enabled, settings = _resolve_adapter_settings()
+    assert enabled is True
+    assert settings.home_dir == tmp_path.resolve()
+    assert settings.akari_mem_url == "http://127.0.0.1:59999"
+    assert settings.akari_mem_db_path == str(db_file)
+
+    # Direct search_akari_mem must still succeed without crashing on non-dict/malformed hebb.json.
+    hits = search_akari_mem("Hebb rerank", limit=3, http_timeout=0.05)
+    assert len(hits) >= 1
+    assert hits[0]["memory"]["id"] == "akari:1"

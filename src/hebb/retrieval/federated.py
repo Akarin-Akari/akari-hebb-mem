@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import httpx
 
@@ -27,6 +27,53 @@ _MAX_DENYLIST_DIR_SCAN = 512
 _HTTP_TIMEOUT_CAP_SECONDS = 2.0
 _DEFAULT_SQLITE_BASE_SCORE = 0.65
 _SQLITE_RANK_STEP = 0.01
+# Theoretical maximum for 2-list RRF with k=60 (MemoryStore._rrf_fusion): 1/61 + 1/61.
+_RRF_MAX_SCORE = 2.0 / 61.0
+
+
+def _readonly_sqlite_uri(path: Path) -> str:
+    """Return a percent-encoded SQLite read-only ``file:`` URI for ``path``."""
+    return f"{path.resolve().as_uri()}?mode=ro"
+
+
+def _is_finite_number(val: Any) -> TypeGuard[int | float]:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+def _sigmoid(logit: float) -> float:
+    """Map an unbounded cross-encoder logit monotonically onto ``[0.0, 1.0]``."""
+    if logit >= 0.0:
+        return 1.0 / (1.0 + math.exp(-logit))
+    exp_x = math.exp(logit)
+    return exp_x / (1.0 + exp_x)
+
+
+def _normalize_akari_score(row: dict[str, Any], *, default_score: float) -> float:
+    """Normalize raw ``akari_mem`` scores onto Hebb's ``[0.0, 1.0]`` scale.
+
+    - ``rerank_score``: unbounded cross-encoder logit mapped unconditionally via
+      logistic sigmoid (strictly monotonic, no piecewise rank inversion).
+    - ``rrf_score``: 2-list k=60 RRF sum in ``(0, 2/61]`` scaled by ``_RRF_MAX_SCORE``
+      and clamped to ``[0.0, 1.0]``.
+    - ``score`` / ``vec_score``: clamped directly into ``[0.0, 1.0]``.
+    """
+    for key in ("rerank_score", "score", "rrf_score", "vec_score"):
+        val = row.get(key)
+        if not _is_finite_number(val):
+            continue
+        numeric = float(val)
+        if key == "rerank_score":
+            return _sigmoid(numeric)
+        if key == "rrf_score":
+            return _clamp01(numeric / _RRF_MAX_SCORE)
+        return _clamp01(numeric)
+    if _is_finite_number(default_score):
+        return _clamp01(float(default_score))
+    return 0.60
 
 
 def _is_path_denied(path: Path, denied_paths: tuple[Path, ...]) -> bool:
@@ -111,7 +158,7 @@ def _known_denied_engineering_repos(settings: Settings, denied_paths: tuple[Path
         return []
     matched: list[Path] = []
     try:
-        uri = f"{eng_db.resolve().as_uri()}?mode=ro"
+        uri = _readonly_sqlite_uri(eng_db)
         with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as conn:
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='repositories'").fetchone():
                 return []
@@ -188,12 +235,17 @@ def _parse_tags(raw_tags: Any) -> list[str]:
 def normalize_akari_record(row: dict[str, Any], *, default_score: float = 0.60) -> dict[str, Any]:
     """Normalize a raw ``akari_mem`` search hit into a Hebb federated candidate dict.
 
+    Normalizes raw cross-encoder logits (``rerank_score`` via logistic sigmoid),
+    2-list k=60 ``rrf_score`` values, and ``score``/``vec_score`` fields onto
+    Hebb's ``[0.0, 1.0]`` scale.
+
     Args:
         row: Raw record dictionary from ``GET /deep`` or read-only SQLite fallback.
-        default_score: Score assigned when ``row`` carries no numeric score field.
+        default_score: Score assigned when ``row`` carries no valid numeric score field.
 
     Returns:
-        Candidate dict with ``score``, ``relevance_score``, ``source``, and ``memory``.
+        Candidate dict with bounded ``[0.0, 1.0]`` ``score`` and ``relevance_score``,
+        ``source``, and ``memory``.
     """
     title = str(row.get("title") or "").strip()
     body = str(row.get("text") or row.get("content") or "").strip()
@@ -204,13 +256,7 @@ def normalize_akari_record(row: dict[str, Any], *, default_score: float = 0.60) 
 
     project = str(row.get("project") or "").strip()
     tags = _parse_tags(row.get("tags"))
-
-    score = default_score
-    for key in ("rerank_score", "score", "rrf_score", "vec_score"):
-        val = row.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
-            score = float(val)
-            break
+    score = _normalize_akari_score(row, default_score=default_score)
 
     row_id = row.get("id", "")
     return {
@@ -313,7 +359,7 @@ def _search_sidecar_sqlite(
     )
 
     try:
-        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        uri = _readonly_sqlite_uri(db_path)
         with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
             conn.row_factory = sqlite3.Row
             and_query = " ".join(f'"{t}"' for t in terms)
@@ -456,7 +502,7 @@ def federated_recall(
 
 def _item_score(item: dict[str, Any]) -> float:
     raw = item.get("score", 0.0)
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+    if _is_finite_number(raw):
         return float(raw)
     return 0.0
 
