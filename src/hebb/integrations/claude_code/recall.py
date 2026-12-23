@@ -103,7 +103,7 @@ def handle_prompt() -> None:
     _recall_and_print(
         query=prompt,
         current_session_id=session_id,
-        timeout=5,
+        timeout=4.0,
         cwd=hook_input.get("cwd"),
         event_name="pre_invocation",
     )
@@ -111,9 +111,12 @@ def handle_prompt() -> None:
 
 def _top_score(results: list[dict[str, Any]]) -> float:
     """Return the numeric top-1 score from a result list, or 0.0 when empty."""
-    if not results:
+    if not results or not isinstance(results[0], dict):
         return 0.0
-    return round(float(results[0].get("score", 0) or 0), 4)
+    try:
+        return round(float(results[0].get("score", 0) or 0), 4)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _skip_current_session_dominant(
@@ -186,6 +189,22 @@ def _load_federated_settings() -> tuple[bool, Settings]:
     return enabled, settings
 
 
+def _resolve_hook_budget(timeout: float, settings: Settings) -> float:
+    """Resolve an aligned hook/federated timeout budget in seconds.
+
+    Uses the hook's own ``timeout`` by default so slow-but-valid Hebb searches
+    (e.g. local cross-encoder rerank or adaptive over-fetch) are not silently
+    cut off at the generic 2.5s ``federated_timeout_seconds`` default while the
+    HTTP client remains open longer. When ``federated_timeout_seconds`` is
+    explicitly configured in ``hebb.json``, bounds both Hebb and federated
+    recall to ``min(timeout, settings.federated_timeout_seconds)``.
+    """
+    budget = float(timeout)
+    if "federated_timeout_seconds" in settings.model_fields_set:
+        budget = min(budget, float(settings.federated_timeout_seconds))
+    return budget
+
+
 def _recall_and_print(
     query: str,
     current_session_id: str,
@@ -196,87 +215,114 @@ def _recall_and_print(
 ) -> None:
     """Shared federated search → filter → emit pipeline for both hooks.
 
-    A hook must never disturb the host: every step — connecting, searching,
-    merging, and shaping the results into output — is guarded so a service
-    outage or a response-shape drift degrades cleanly instead of raising a
-    traceback into Claude Code / Codex. When Hebb is unreachable, knowledge
-    sidecar hits still survive and render.
+    A hook must never disturb the host: every step — loading settings,
+    connecting, searching, filtering, merging, and shaping the results into
+    output — is guarded so a service outage or a response-shape drift degrades
+    cleanly instead of raising a traceback into Claude Code / Codex. When Hebb
+    is unreachable, knowledge sidecar hits still survive and render.
 
     Args:
         query: Search query string.
         current_session_id: Session id whose own memories are excluded from
             recall; ``""`` disables that filter.
-        timeout: Per-request HTTP timeout in seconds for the Hebb client.
+        timeout: Hook timeout budget in seconds, shared across the Hebb client
+            and :func:`federated_recall`.
         cwd: Optional working directory for repository scoping and denylist
             resolution.
         event_name: Audit event label (``session_start`` or ``pre_invocation``).
     """
     raw_holder: list[list[dict[str, Any]]] = []
+    hebb_state: dict[str, Any] = {"down": False, "error": None, "completed": False}
 
-    def _hebb_fetcher() -> list[dict[str, Any]]:
-        client = get_client(timeout=timeout)
-        try:
-            raw_hits, cross_hits = _fetch_raw_and_cross(client, query, current_session_id, cwd)
-            raw_holder.append(raw_hits)
-            return cross_hits
-        finally:
-            client.close()
-
-    kb_enabled, settings = _load_federated_settings()
     try:
+        kb_enabled, settings = _load_federated_settings()
+        budget = _resolve_hook_budget(timeout, settings)
+
+        def _hebb_fetcher() -> list[dict[str, Any]]:
+            try:
+                client = get_client(timeout=budget)
+            except Exception as exc:
+                hebb_state["down"] = True
+                hebb_state["error"] = str(exc)
+                raise
+            try:
+                raw_hits, cross_hits = _fetch_raw_and_cross(client, query, current_session_id, cwd)
+                raw_holder.append(raw_hits)
+                hebb_state["completed"] = True
+                return cross_hits
+            except Exception as exc:
+                hebb_state["down"] = True
+                hebb_state["error"] = str(exc)
+                raise
+            finally:
+                client.close()
+
         hebb_hits, kb_hits = federated_recall(
             query,
             hebb_fetcher=_hebb_fetcher,
             settings=settings,
             cwd=cwd,
             limit=_KB_TOP_K if kb_enabled else 0,
+            timeout=budget,
         )
-    except Exception:
-        logger.debug("Federated memory recall failed", exc_info=True)
-        return
 
-    raw = raw_holder[0] if raw_holder else []
-    if _skip_current_session_dominant(raw, hebb_hits, current_session_id):
-        if not kb_hits:
+        raw = raw_holder[0] if raw_holder else []
+        hebb_down = bool(hebb_state["down"])
+        hebb_suppressed: str | None = None
+
+        if _skip_current_session_dominant(raw, hebb_hits, current_session_id):
+            if not kb_hits:
+                write_audit_event(
+                    "skipped_current_session_dominant",
+                    {
+                        "outcome": "session_dominant",
+                        "hook": event_name,
+                        "session_id": current_session_id,
+                        "query": query[:200],
+                        "raw_count": len(raw),
+                        "cross_count": len(hebb_hits),
+                        "hebb_count": len(hebb_hits),
+                        "kb_count": 0,
+                        "hebb_down": hebb_down,
+                        "raw_top_score": _top_score(raw),
+                        "cross_top_score": _top_score(hebb_hits),
+                        "raw_top": summarize_hits(raw, limit=3),
+                    },
+                )
+                return
+            hebb_hits = []
+            hebb_suppressed = "session_dominant"
+
+        results = merge_federated_candidates(
+            hebb_hits,
+            kb_hits,
+            max_total=_TOP_K_RETURN,
+            per_source_quota=_PER_SOURCE_QUOTA,
+        )
+
+        telemetry: dict[str, Any] = {
+            "hebb_count": len(hebb_hits),
+            "kb_count": len(kb_hits),
+            "hebb_down": hebb_down,
+        }
+        if hebb_suppressed:
+            telemetry["hebb_suppressed"] = hebb_suppressed
+
+        emitted = _emit(results) if results else 0
+        if emitted == 0:
             write_audit_event(
-                "skipped_current_session_dominant",
+                event_name,
                 {
-                    "outcome": "session_dominant",
-                    "hook": event_name,
+                    "outcome": "service_down" if hebb_down else "empty",
                     "session_id": current_session_id,
                     "query": query[:200],
                     "raw_count": len(raw),
-                    "cross_count": len(hebb_hits),
-                    "raw_top_score": _top_score(raw),
-                    "cross_top_score": _top_score(hebb_hits),
-                    "raw_top": summarize_hits(raw, limit=3),
+                    "injected_count": 0,
+                    **telemetry,
                 },
             )
             return
-        hebb_hits = []
 
-    results = merge_federated_candidates(
-        hebb_hits,
-        kb_hits,
-        max_total=_TOP_K_RETURN,
-        per_source_quota=_PER_SOURCE_QUOTA,
-    )
-
-    if not results:
-        write_audit_event(
-            event_name,
-            {
-                "outcome": "empty",
-                "session_id": current_session_id,
-                "query": query[:200],
-                "raw_count": len(raw),
-                "injected_count": 0,
-            },
-        )
-        return
-
-    try:
-        _emit(results)
         write_audit_event(
             event_name,
             {
@@ -284,15 +330,26 @@ def _recall_and_print(
                 "session_id": current_session_id,
                 "query": query[:200],
                 "raw_count": len(raw),
-                "injected_count": len(results),
+                "injected_count": emitted,
                 "top_score": _top_score(results),
                 "hits": summarize_hits(results, limit=5),
+                **telemetry,
             },
         )
-    except Exception:
-        # Response-shape drift (a missing ``content``/``memory`` key, a
-        # non-string field) must not raise out of the hook.
-        logger.debug("Memory recall output failed", exc_info=True)
+    except Exception as exc:
+        # Guard every step (settings, search, filter, merge, emit) so a service
+        # outage or response-shape drift never raises out of the hook.
+        logger.debug("Federated memory recall failed", exc_info=True)
+        write_audit_event(
+            event_name,
+            {
+                "outcome": "error",
+                "session_id": current_session_id,
+                "query": query[:200],
+                "error": str(exc),
+                "hebb_down": bool(hebb_state["down"]),
+            },
+        )
 
 
 def _fetch_raw_and_cross(
@@ -310,7 +367,8 @@ def _fetch_raw_and_cross(
         )
         resp.raise_for_status()
         data = resp.json()
-        results = data.get("results", []) or []
+        raw_items = data.get("results", []) if isinstance(data, dict) else []
+        results = [r for r in raw_items if isinstance(r, dict)] if isinstance(raw_items, list) else []
 
         filtered = [r for r in results if not _is_current_session(r, current_session_id)]
 
@@ -342,38 +400,55 @@ def _fetch_filtered(client: httpx.Client, query: str, current_session_id: str) -
 
 def _is_current_session(result: dict[str, Any], current_session_id: str) -> bool:
     """True when a result belongs to the session that triggered the recall."""
-    if not current_session_id:
+    if not current_session_id or not isinstance(result, dict):
         return False
-    mem = result.get("memory") or {}
-    meta = mem.get("metadata") or {}
+    mem = result.get("memory")
+    if not isinstance(mem, dict):
+        return False
+    meta = mem.get("metadata")
+    if not isinstance(meta, dict):
+        return False
     return bool(meta.get("session_id") == current_session_id)
 
 
-def _emit(results: list[dict[str, Any]]) -> None:
+def _emit(results: list[dict[str, Any]]) -> int:
     """Render filtered results as a ``<cross-session-memory>`` block.
 
-    Each result is shaped defensively: a malformed entry (no ``memory`` or no
-    ``content``) is skipped rather than allowed to raise out of the hook.
+    Each result is shaped defensively: a malformed entry (non-dict item, no
+    ``memory`` dict, or no ``content``) is skipped rather than allowed to raise
+    out of the hook.
 
     Args:
         results: Filtered search-result dicts to render.
+
+    Returns:
+        Number of valid memory lines written to stdout.
     """
     lines: list[str] = []
     for r in results:
-        mem = r.get("memory") or {}
+        if not isinstance(r, dict):
+            continue
+        mem = r.get("memory")
+        if not isinstance(mem, dict):
+            continue
         content = str(mem.get("content") or "")
         if not content:
             continue
         if len(content) > _MAX_INJECT_CHARS:
             content = content[:_MAX_INJECT_CHARS] + "..."
-        score = r.get("score", 0) or 0
+        try:
+            score = float(r.get("score", 0) or 0)
+        except (TypeError, ValueError):
+            score = 0.0
         partition = mem.get("partition_id", "")
-        tags = mem.get("tags") or []
+        raw_tags = mem.get("tags")
+        tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
         tag_str = f" tags=[{', '.join(tags)}]" if tags else ""
         lines.append(f"[{partition}] (score={score:.2f}{tag_str}) {content}")
 
     if not lines:
-        return
+        return 0
 
     output = "\n".join(lines)
     sys.stdout.write(f'<cross-session-memory source="hebb" count="{len(lines)}">\n{output}\n</cross-session-memory>\n')
+    return len(lines)

@@ -32,6 +32,12 @@ class Embedder:
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+    monkeypatch.setenv("AHM_HOME", str(tmp_path / "ahm-home"))
+    monkeypatch.setenv("AKARI_MEM_HOME", str(tmp_path / "akari-mem-home"))
+    monkeypatch.setenv("AKARI_MEM_URL", "http://127.0.0.1:59999")
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "0")
+    monkeypatch.delenv("AKARI_MEM_DB_PATH", raising=False)
+    monkeypatch.delenv("AKARI_MEM_DATA_DIR", raising=False)
     root = tmp_path / "a" / "repo"
     other = tmp_path / "b" / "repo"
     for p in (root, other):

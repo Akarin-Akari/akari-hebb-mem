@@ -23,6 +23,12 @@ from hebb.integrations.claude_code.transcript import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _disable_sidecar_for_hebb_unit_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep pure Claude Code Hebb-hook tests deterministic and free of sidecar I/O."""
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "0")
+
+
 class _FakeResponse:
     def __init__(self, payload: dict | None = None) -> None:
         self._payload = payload or {}

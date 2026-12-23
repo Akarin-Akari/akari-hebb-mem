@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -694,3 +696,50 @@ def test_merge_federated_candidates_boundary_cases() -> None:
     deduped = merge_federated_candidates(dup_within_hebb, dup_within_kb, max_total=4, per_source_quota=2)
     assert len(deduped) == 3
     assert [m["score"] for m in deduped] == [0.92, 0.88, 0.70]
+
+
+def test_merge_federated_candidates_guards_malformed_items() -> None:
+    malformed_hebb: list[Any] = [
+        {"score": 0.9, "memory": "oops"},
+        "not-a-dict",
+        123,
+        {"score": "nan-text", "memory": None},
+        {"score": 0.82, "memory": {"content": "valid hebb hit"}},
+    ]
+    malformed_kb: list[Any] = [
+        {"score": 0.88, "memory": 42},
+        {"score": 0.75, "memory": {"content": "valid kb hit"}},
+    ]
+    merged = merge_federated_candidates(malformed_hebb, malformed_kb, max_total=4, per_source_quota=2)
+    contents = [m["memory"]["content"] for m in merged if isinstance(m.get("memory"), dict) and m["memory"].get("content")]
+    assert "valid hebb hit" in contents
+    assert "valid kb hit" in contents
+
+
+def test_federated_recall_hung_worker_does_not_delay_subprocess_exit(tmp_path: Path) -> None:
+    """Daemon worker threads must not block Python interpreter shutdown (unlike ThreadPoolExecutor)."""
+    script = (
+        "import time\n"
+        "from unittest.mock import patch\n"
+        "from hebb.config.settings import Settings\n"
+        "from hebb.retrieval.federated import federated_recall\n"
+        "def slow_hebb():\n"
+        "    time.sleep(3.5)\n"
+        "    return [{'score': 0.9, 'memory': {'content': 'late'}}]\n"
+        "kb = [{'score': 0.85, 'source': 'akari_mem', 'memory': {'content': 'fast kb'}}]\n"
+        "settings = Settings(akari_mem_url='http://127.0.0.1:59999')\n"
+        "with patch('hebb.retrieval.federated.search_knowledge_sidecar', return_value=kb):\n"
+        "    h, k = federated_recall('q', hebb_fetcher=slow_hebb, settings=settings, timeout=0.1)\n"
+        "assert h == [] and len(k) == 1\n"
+    )
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    elapsed = time.monotonic() - t0
+    assert proc.returncode == 0, proc.stderr
+    assert elapsed < 2.0, f"Subprocess hung at exit for {elapsed:.2f}s (expected < 2.0s)"

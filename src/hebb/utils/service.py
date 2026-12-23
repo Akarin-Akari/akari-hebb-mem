@@ -40,34 +40,50 @@ def resolve_base_url() -> str:
         return "http://localhost:8321"
 
 
-def is_server_running(url: str | None = None) -> bool:
-    """Check if the Hebb Mind service is reachable."""
+def is_server_running(url: str | None = None, *, timeout: float = 3.0) -> bool:
+    """Check if the Hebb Mind service is reachable.
+
+    Args:
+        url: Optional base URL override. Defaults to :func:`resolve_base_url`.
+        timeout: HTTP timeout in seconds for the ``/health`` probe.
+
+    Returns:
+        ``True`` if ``GET /health`` responds with a 2xx/3xx status within
+        *timeout*, ``False`` otherwise.
+    """
     if url is None:
         url = resolve_base_url()
     try:
-        httpx.get(f"{url}/health", timeout=3)
+        resp = httpx.get(f"{url}/health", timeout=timeout)
+        resp.raise_for_status()
         return True
-    except (
-        httpx.ConnectError,
-        httpx.RemoteProtocolError,
-        httpx.ReadError,
-        httpx.ReadTimeout,
-        httpx.ConnectTimeout,
-    ):
+    except httpx.HTTPError:
         return False
 
 
-def ensure_service_running(*, wait_seconds: float = 15.0) -> bool:
+def ensure_service_running(*, wait_seconds: float = 15.0, probe_timeout: float = 3.0) -> bool:
     """Ask the OS service manager to start Hebb Mind if it isn't running.
 
-    Returns ``True`` if the server is reachable after the attempt,
-    ``False`` if no installed service was available or it failed to start.
-    Never blocks the caller for more than *wait_seconds*.
+    Args:
+        wait_seconds: Maximum wall-clock seconds to wait after starting the
+            service. Non-positive values perform only a single health probe.
+        probe_timeout: Per-probe ``/health`` timeout in seconds.
+
+    Returns:
+        ``True`` if the server is reachable after the attempt, ``False`` if no
+        installed service was available or it failed to start. Never blocks the
+        caller past *wait_seconds*.
     """
     url = resolve_base_url()
+    effective_probe = (
+        max(0.05, min(probe_timeout, wait_seconds)) if wait_seconds > 0 else max(0.05, probe_timeout)
+    )
 
-    if is_server_running(url):
+    if is_server_running(url, timeout=effective_probe):
         return True
+
+    if wait_seconds <= 0:
+        return False
 
     # Remote URL — the user manages that server.
     if os.environ.get("HEBB_URL"):
@@ -98,8 +114,13 @@ def ensure_service_running(*, wait_seconds: float = 15.0) -> bool:
         return False
 
     deadline = time.monotonic() + wait_seconds
-    while time.monotonic() < deadline:
-        if is_server_running(url):
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if is_server_running(url, timeout=min(effective_probe, remaining)):
             return True
-        time.sleep(0.5)
+        sleep_for = min(0.5, deadline - time.monotonic())
+        if sleep_for > 0:
+            time.sleep(sleep_for)
     return False
