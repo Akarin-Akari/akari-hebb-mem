@@ -19,6 +19,7 @@ admin/sudo elevation and Hebb Mind will prompt for it.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -134,16 +135,20 @@ def _has_custom_home_env() -> bool:
 
 
 def _os_service_matches_home(manager: ServiceManager, target_home: Path) -> bool:
-    """Return True if the OS service is installed and bound to *target_home*."""
+    """Return True only if the OS service is installed and verified to bind *target_home*."""
     state = manager.status()
     if not state.installed:
         return False
     reg_fn = getattr(manager, "_registered_home", None)
-    if callable(reg_fn):
-        registered = reg_fn()
-        if registered:
-            return Path(str(registered)).expanduser().resolve() == target_home.resolve()
-    return True
+    if not callable(reg_fn):
+        return False
+    registered = reg_fn()
+    if not registered:
+        return False
+    try:
+        return Path(str(registered)).expanduser().resolve() == target_home.resolve()
+    except OSError:
+        return False
 
 
 def _use_workspace_local(manager: ServiceManager) -> Path | None:
@@ -171,34 +176,111 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _is_hebb_serve_process(pid: int) -> bool:
-    """Verify *pid* belongs to a Hebb server process before signalling it."""
+def _get_process_cmdline(pid: int) -> str | None:
+    """Return the OS command line for *pid*, or ``None`` if unavailable (fail closed)."""
+    if os.name == "posix":
+        try:
+            res = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=3,
+            )
+        except Exception:
+            return None
+        if res.returncode != 0:
+            return None
+        return res.stdout.strip() or None
+
+    if os.name == "nt":
+        for cmd in (
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
+            ],
+            ["wmic", "process", "where", f"ProcessId={pid}", "get", "CommandLine", "/VALUE"],
+        ):
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=3)
+            except Exception:
+                continue
+            if res.returncode != 0:
+                continue
+            out = res.stdout.strip()
+            if not out:
+                continue
+            if cmd[0] == "wmic":
+                for line in out.splitlines():
+                    if line.startswith("CommandLine="):
+                        val = line[len("CommandLine=") :].strip()
+                        if val:
+                            return val
+            else:
+                return out
+        return None
+
+    return None
+
+
+def _extract_home_arg(cmdline: str) -> str | None:
+    """Extract the ``--home`` argument value from a process command line."""
+    match = re.search(r"(?:^|\s)--home(?:=|\s+)(.+)$", cmdline)
+    if not match:
+        return None
+    tail = match.group(1).strip()
+    if not tail:
+        return None
+    if tail[0] in ('"', "'"):
+        quote = tail[0]
+        end = tail.find(quote, 1)
+        if end == -1:
+            return None
+        return tail[1:end]
+    return re.split(r"\s+--\w+", tail, maxsplit=1)[0].strip() or None
+
+
+def _is_hebb_serve_process(
+    pid: int,
+    *,
+    expected_port: int | None = None,
+    hebb_home: Path | None = None,
+) -> bool:
+    """Verify *pid* belongs to this workspace's Hebb ``_serve`` process before signalling it."""
     if not _pid_alive(pid):
         return False
-    if os.name != "posix":
-        return True
-    try:
-        res = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=3,
-        )
-    except Exception:
+    cmdline = _get_process_cmdline(pid)
+    if not cmdline:
         return False
-    if res.returncode != 0:
+    cmdline_lower = cmdline.lower()
+    if "hebb.cli.main" not in cmdline_lower:
         return False
-    cmdline = res.stdout.strip().lower()
-    return "hebb" in cmdline and ("_serve" in cmdline or "uvicorn" in cmdline)
+    if not re.search(r"(?:^|\s)_serve(?:\s|$)", cmdline):
+        return False
+    if expected_port is not None:
+        if not re.search(rf"(?:^|\s)--port(?:=|\s+){expected_port}(?:\s|$)", cmdline):
+            return False
+    if hebb_home is not None:
+        home_arg = _extract_home_arg(cmdline)
+        if not home_arg:
+            return False
+        try:
+            if Path(home_arg).expanduser().resolve() != hebb_home.resolve():
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def _load_workspace_settings(hebb_home: Path) -> tuple[str, int, str]:
     """Load bind host, port, and probe URL for a workspace-local server."""
     from hebb.config.loader import load_settings
+    from hebb.config.settings import Settings
 
     cfg_path = hebb_home / "hebb.json"
-    settings = load_settings(cfg_path) if cfg_path.is_file() else load_settings()
+    settings = load_settings(cfg_path) if cfg_path.is_file() else Settings(home_dir=hebb_home.resolve())
     bind_host = settings.host
     port = settings.port
     env_url = os.environ.get("HEBB_URL", "").strip()
@@ -212,13 +294,14 @@ def _load_workspace_settings(hebb_home: Path) -> tuple[str, int, str]:
 
 def _start_local_server(hebb_home: Path) -> str:
     """Spawn a detached workspace-local Hebb server using ``<hebb_home>/hebb.pid``."""
-    hebb_home.mkdir(parents=True, exist_ok=True)
-    logs_dir = hebb_home / "logs"
+    resolved_home = hebb_home.resolve()
+    resolved_home.mkdir(parents=True, exist_ok=True)
+    logs_dir = resolved_home / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    pid_path = hebb_home / "hebb.pid"
+    pid_path = resolved_home / "hebb.pid"
     log_path = logs_dir / "server.log"
 
-    bind_host, port, probe_url = _load_workspace_settings(hebb_home)
+    bind_host, port, probe_url = _load_workspace_settings(resolved_home)
 
     # Check if already running under this workspace's PID file.
     if pid_path.is_file():
@@ -226,8 +309,10 @@ def _start_local_server(hebb_home: Path) -> str:
             existing_pid = int(pid_path.read_text(encoding="utf-8").strip())
         except (ValueError, OSError):
             existing_pid = 0
-        if existing_pid > 0 and _is_hebb_serve_process(existing_pid) and _wait_until_healthy(
-            probe_url, attempts=1, interval=0.1
+        if (
+            existing_pid > 0
+            and _is_hebb_serve_process(existing_pid, expected_port=port, hebb_home=resolved_home)
+            and _wait_until_healthy(probe_url, attempts=1, interval=0.1)
         ):
             return probe_url
         pid_path.unlink(missing_ok=True)
@@ -241,13 +326,15 @@ def _start_local_server(hebb_home: Path) -> str:
         bind_host,
         "--port",
         str(port),
+        "--home",
+        str(resolved_home),
     ]
     env = dict(os.environ)
-    env["HEBB_HOME"] = str(hebb_home)
+    env["HEBB_HOME"] = str(resolved_home)
 
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
-        "cwd": str(hebb_home),
+        "cwd": str(resolved_home),
         "env": env,
         "close_fds": True,
     }
@@ -270,7 +357,8 @@ def _start_local_server(hebb_home: Path) -> str:
 
 def _stop_local_server(hebb_home: Path, *, timeout: float = 5.0) -> bool:
     """Stop a workspace-local server cleanly via SIGTERM -> wait -> SIGKILL."""
-    pid_path = hebb_home / "hebb.pid"
+    resolved_home = hebb_home.resolve()
+    pid_path = resolved_home / "hebb.pid"
     if not pid_path.is_file():
         return False
 
@@ -279,32 +367,49 @@ def _stop_local_server(hebb_home: Path, *, timeout: float = 5.0) -> bool:
     except (ValueError, OSError):
         pid_path.unlink(missing_ok=True)
         return False
+    if pid <= 0:
+        pid_path.unlink(missing_ok=True)
+        return False
 
-    stopped = False
-    if _is_hebb_serve_process(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-            stopped = True
-        except ProcessLookupError:
-            stopped = True
-        except OSError as exc:
-            raise ServiceError(f"Failed to stop workspace server (pid={pid}): {exc}") from exc
+    _, port, _ = _load_workspace_settings(resolved_home)
+    if not _is_hebb_serve_process(pid, expected_port=port, hebb_home=resolved_home):
+        pid_path.unlink(missing_ok=True)
+        return False
 
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and _pid_alive(pid):
-            time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pid_path.unlink(missing_ok=True)
+        return True
+    except OSError as exc:
+        raise ServiceError(f"Failed to stop workspace server (pid={pid}): {exc}") from exc
 
-        if _pid_alive(pid) and hasattr(signal, "SIGKILL"):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and _pid_alive(pid):
+        time.sleep(0.1)
+
+    if _pid_alive(pid) and _is_hebb_serve_process(pid, expected_port=port, hebb_home=resolved_home):
+        if hasattr(signal, "SIGKILL"):
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                pid_path.unlink(missing_ok=True)
+                return True
+            except OSError as exc:
+                raise ServiceError(f"Failed to force-stop workspace server (pid={pid}): {exc}") from exc
+
             kill_deadline = time.monotonic() + 1.0
             while time.monotonic() < kill_deadline and _pid_alive(pid):
                 time.sleep(0.05)
 
+    if _pid_alive(pid) and _is_hebb_serve_process(pid, expected_port=port, hebb_home=resolved_home):
+        raise ServiceError(
+            f"Workspace server (pid={pid}) did not terminate after stop timeout; "
+            f"PID file preserved at {pid_path}"
+        )
+
     pid_path.unlink(missing_ok=True)
-    return stopped
+    return True
 
 
 @click.group("service")

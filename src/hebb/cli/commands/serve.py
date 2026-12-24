@@ -9,6 +9,8 @@ users should use ``hebb service install`` / ``hebb service start``.
 from __future__ import annotations
 
 import logging
+import os
+from pathlib import Path
 
 import click
 
@@ -24,13 +26,16 @@ def _configure_server_logging() -> None:
 @click.command("_serve", hidden=True)
 @click.option("--host", default=None, help="Override host from config")
 @click.option("--port", default=None, type=int, help="Override port from config")
-def serve_cmd(host: str | None, port: int | None) -> None:
+@click.option("--home", default=None, help="Override workspace home directory")
+def serve_cmd(host: str | None, port: int | None, home: str | None) -> None:
     """Run the Hebb Mind API server in the foreground (used by the OS service manager)."""
     import uvicorn
 
     from hebb.config.loader import load_settings
 
     _configure_server_logging()
+    if home:
+        os.environ["HEBB_HOME"] = str(Path(home).expanduser().resolve())
     settings = load_settings()
     final_host = host or settings.host
     final_port = port or settings.port

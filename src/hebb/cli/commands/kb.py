@@ -175,25 +175,49 @@ def stop_kb_sidecar(*, wait_seconds: float = 5.0) -> tuple[bool, str]:
 
     Returns:
         ``(was_running, base_url)`` tuple.
+
+    Raises:
+        click.ClickException: If the sidecar daemon is still running after
+            the shutdown request and wait window expire.
     """
+    import urllib.error
+
     from akari_mem.daemon_client import DaemonError
 
     client = _make_readonly_client()
+    url = str(client.base_url)
     if not client.is_running():
-        return False, str(client.base_url)
+        return False, url
 
+    shutdown_error: DaemonError | None = None
+    http_rejected = False
     try:
         client.shutdown()
-    except DaemonError:
-        # Connection may close immediately as the daemon shuts down.
-        pass
+    except DaemonError as exc:
+        # Connection may close immediately as the daemon shuts down; record
+        # the error and verify below whether the daemon actually stopped.
+        shutdown_error = exc
+        http_rejected = isinstance(exc.__cause__, urllib.error.HTTPError) or str(exc).startswith("HTTP ")
+
+    if http_rejected:
+        if not client.is_running(timeout=0.5):
+            return True, url
+        raise click.ClickException(f"Akari-Mem sidecar at {url} rejected shutdown: {shutdown_error}") from shutdown_error
 
     deadline = time.monotonic() + wait_seconds
-    while time.monotonic() < deadline:
+    while True:
         if not client.is_running(timeout=0.5):
+            return True, url
+        if time.monotonic() >= deadline:
             break
         time.sleep(0.1)
-    return True, str(client.base_url)
+
+    if client.is_running(timeout=0.5):
+        detail = f": {shutdown_error}" if shutdown_error is not None else ""
+        raise click.ClickException(
+            f"Akari-Mem sidecar at {url} did not stop within {wait_seconds:.1f}s{detail}"
+        ) from shutdown_error
+    return True, url
 
 
 def _require_daemon_stopped(action: str) -> dict[str, Any]:
@@ -310,11 +334,13 @@ def kb_backup(output: Path | None) -> None:
     if not db_path.is_file():
         raise click.ClickException(f"Akari-Mem database not found: {db_path}")
 
-    backup_dir = output.expanduser().resolve() if output is not None else (get_kb_home() / "backups")
     try:
+        backup_dir = output.expanduser().resolve() if output is not None else (get_kb_home() / "backups")
         manifest = backup_mod.create_backup(db_path=db_path, backup_dir=backup_dir)
     except backup_mod.SnapshotError as exc:
         raise click.ClickException(f"Backup failed ({exc.code}): {exc.message}") from exc
+    except OSError as exc:
+        raise click.ClickException(f"Backup failed: {exc}") from exc
 
     manifest_path = manifest.get("manifest_path")
     if not manifest_path or not backup_mod.verify_backup(manifest_path):

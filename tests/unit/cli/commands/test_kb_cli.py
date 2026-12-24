@@ -614,6 +614,7 @@ def test_service_isolated_ahm_home_local_server_start_and_stop(
     assert res_start.exit_code == 0, res_start.output
     assert spawned["cmd"][:4] == [sys.executable, "-m", "hebb.cli.main", "_serve"]
     assert "--port" in spawned["cmd"] and "19321" in spawned["cmd"]
+    assert "--home" in spawned["cmd"] and str(mem_home.resolve()) in spawned["cmd"]
     assert spawned["kwargs"].get("start_new_session") is True
 
     pid_file = mem_home / "hebb.pid"
@@ -623,20 +624,292 @@ def test_service_isolated_ahm_home_local_server_start_and_stop(
     # Stop sends SIGTERM after verifying PID, waits, and removes PID file
     killed: list[tuple[int, int]] = []
     alive_state = {"alive": True}
+    verify_calls: list[tuple[int, int | None, Path | None]] = []
 
     def fake_kill(pid: int, sig: int) -> None:
         killed.append((pid, sig))
         if sig == signal.SIGTERM:
             alive_state["alive"] = False
 
+    def fake_is_serve(
+        pid: int,
+        *,
+        expected_port: int | None = None,
+        hebb_home: Path | None = None,
+    ) -> bool:
+        verify_calls.append((pid, expected_port, hebb_home))
+        return pid == 424242 and expected_port == 19321 and hebb_home == mem_home.resolve()
+
     monkeypatch.setattr(service_cli, "_pid_alive", lambda pid: alive_state["alive"])
-    monkeypatch.setattr(service_cli, "_is_hebb_serve_process", lambda pid: pid == 424242)
+    monkeypatch.setattr(service_cli, "_is_hebb_serve_process", fake_is_serve)
     monkeypatch.setattr(service_cli.os, "kill", fake_kill)
 
     res_stop = runner.invoke(service_cli.service_cmd, ["stop"])
     assert res_stop.exit_code == 0, res_stop.output
     assert (424242, signal.SIGTERM) in killed
+    assert verify_calls
     assert not pid_file.exists()
+
+
+# ---------------------------------------------------------------------------
+# 3b. Hardening regressions: PID safety, AHM_HOME isolation, Windows logs, kb stop/backup
+# ---------------------------------------------------------------------------
+
+
+def test_is_hebb_serve_process_verifies_workspace_port_home_and_non_posix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    real_get_cmdline = service_cli._get_process_cmdline
+    ws_a = tmp_path / "ws alpha" / "memory"
+    ws_b = tmp_path / "ws beta" / "memory"
+    ws_a.mkdir(parents=True)
+    ws_b.mkdir(parents=True)
+
+    monkeypatch.setattr(service_cli, "_pid_alive", lambda _pid: True)
+
+    # Exact match for this workspace (including spaces in path)
+    monkeypatch.setattr(
+        service_cli,
+        "_get_process_cmdline",
+        lambda _pid: f"/usr/bin/python -m hebb.cli.main _serve --host 127.0.0.1 --port 19321 --home {ws_a.resolve()}",
+    )
+    assert service_cli._is_hebb_serve_process(1234, expected_port=19321, hebb_home=ws_a) is True
+    # Wrong port or wrong workspace must NOT match
+    assert service_cli._is_hebb_serve_process(1234, expected_port=8321, hebb_home=ws_a) is False
+    assert service_cli._is_hebb_serve_process(1234, expected_port=19321, hebb_home=ws_b) is False
+
+    # Production com.hebb.server invocation must NOT match
+    monkeypatch.setattr(service_cli, "_get_process_cmdline", lambda _pid: "/usr/local/bin/hebb _serve")
+    assert service_cli._is_hebb_serve_process(1234, expected_port=19321, hebb_home=ws_a) is False
+
+    # Generic uvicorn / unrelated process must NOT match
+    monkeypatch.setattr(service_cli, "_get_process_cmdline", lambda _pid: "python -m uvicorn hebb.app:app --port 19321")
+    assert service_cli._is_hebb_serve_process(1234, expected_port=19321, hebb_home=ws_a) is False
+
+    # Non-POSIX fails closed when cmdline lookup fails (never blindly returns True)
+    monkeypatch.setattr(service_cli, "_get_process_cmdline", real_get_cmdline)
+    monkeypatch.setattr(service_cli.os, "name", "nt")
+    monkeypatch.setattr(service_cli.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no tool")))
+    assert service_cli._get_process_cmdline(1234) is None
+    assert service_cli._is_hebb_serve_process(1234, expected_port=19321, hebb_home=ws_a) is False
+
+
+def test_stop_local_server_rechecks_pid_before_sigkill_and_handles_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "hebb.json").write_text(json.dumps({"port": 19400}), encoding="utf-8")
+    pid_file = ws / "hebb.pid"
+
+    # Case 1: PID reused during SIGTERM wait -> must NOT send SIGKILL
+    pid_file.write_text("55555\n", encoding="utf-8")
+    signals_sent: list[int] = []
+    checks = {"count": 0}
+
+    def fake_verify_reused(pid: int, *, expected_port: int | None = None, hebb_home: Path | None = None) -> bool:
+        checks["count"] += 1
+        return checks["count"] == 1  # True before SIGTERM, False before SIGKILL (PID reused)
+
+    monkeypatch.setattr(service_cli, "_is_hebb_serve_process", fake_verify_reused)
+    monkeypatch.setattr(service_cli, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(service_cli.os, "kill", lambda _pid, sig: signals_sent.append(sig))
+    monkeypatch.setattr(service_cli.time, "sleep", lambda _s: None)
+
+    assert service_cli._stop_local_server(ws, timeout=0.0) is True
+    assert signals_sent == [signal.SIGTERM]
+    assert not pid_file.exists()
+
+    # Case 2: SIGKILL raises PermissionError -> raises ServiceError and preserves hebb.pid
+    pid_file.write_text("55556\n", encoding="utf-8")
+
+    def fake_kill_perm(_pid: int, sig: int) -> None:
+        if sig == signal.SIGKILL:
+            raise PermissionError("operation not permitted")
+
+    monkeypatch.setattr(service_cli, "_is_hebb_serve_process", lambda _p, **_k: True)
+    monkeypatch.setattr(service_cli, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(service_cli.os, "kill", fake_kill_perm)
+
+    with pytest.raises(sm.ServiceError, match="force-stop"):
+        service_cli._stop_local_server(ws, timeout=0.0)
+    assert pid_file.exists()
+
+    # Case 3: Process stays alive after SIGKILL deadline -> raises ServiceError and preserves hebb.pid
+    pid_file.write_text("55557\n", encoding="utf-8")
+    monkeypatch.setattr(service_cli.os, "kill", lambda _pid, _sig: None)
+
+    with pytest.raises(sm.ServiceError, match="did not terminate"):
+        service_cli._stop_local_server(ws, timeout=0.0)
+    assert pid_file.exists()
+
+
+def test_ahm_home_and_workspace_settings_ignore_stray_cwd_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from hebb.config.loader import load_settings
+
+    stray_cwd = tmp_path / "stray_cwd"
+    stray_cwd.mkdir()
+    (stray_cwd / "hebb.json").write_text(json.dumps({"port": 8321, "host": "0.0.0.0"}), encoding="utf-8")
+    monkeypatch.chdir(stray_cwd)
+
+    ahm_root = tmp_path / "isolated_ahm"
+    monkeypatch.delenv("HEBB_HOME", raising=False)
+    monkeypatch.delenv("HEBB_URL", raising=False)
+    monkeypatch.setenv("AHM_HOME", str(ahm_root))
+
+    # 1. find_config_file & load_settings must ignore stray cwd/hebb.json when AHM_HOME is set
+    assert find_config_file() is None
+    settings = load_settings()
+    assert settings.port == 18321
+    assert settings.home_dir == (ahm_root / "memory").resolve()
+
+    # 2. HEBB_HOME also ignores stray cwd/hebb.json
+    hebb_root = tmp_path / "isolated_hebb"
+    monkeypatch.setenv("HEBB_HOME", str(hebb_root))
+    assert find_config_file() is None
+    hebb_settings = load_settings()
+    assert hebb_settings.port == 18321
+    assert hebb_settings.home_dir == hebb_root.resolve()
+
+    # 3. _load_workspace_settings without hebb_home/hebb.json ignores stray cwd/hebb.json even without env vars
+    monkeypatch.delenv("HEBB_HOME", raising=False)
+    monkeypatch.delenv("AHM_HOME", raising=False)
+    fresh_ws = tmp_path / "fresh_ws"
+    fresh_ws.mkdir()
+    bind_host, port, probe_url = service_cli._load_workspace_settings(fresh_ws)
+    assert port == 18321
+    assert probe_url == "http://127.0.0.1:18321"
+    assert bind_host == Settings().host
+
+
+def test_os_service_matches_home_fails_closed_when_registered_home_unreadable(tmp_path: Path) -> None:
+    target = tmp_path / "custom_home"
+    target.mkdir()
+
+    class _UnreadableMgr:
+        def status(self) -> sm.ServiceStatus:
+            return sm.ServiceStatus(installed=True, running=True, detail="ok")
+
+        def _registered_home(self) -> str | None:
+            return None
+
+    class _NoRegMethodMgr:
+        def status(self) -> sm.ServiceStatus:
+            return sm.ServiceStatus(installed=True, running=True, detail="ok")
+
+    assert service_cli._os_service_matches_home(_UnreadableMgr(), target) is False  # type: ignore[arg-type]
+    assert service_cli._os_service_matches_home(_NoRegMethodMgr(), target) is False  # type: ignore[arg-type]
+
+
+def test_windows_task_manager_isolates_log_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData"))
+    monkeypatch.setattr(sm, "hebb_command", lambda: ["C:\\Python\\hebb.exe"])
+    mgr = sm.WindowsTaskManager(scope="user", home=tmp_path)
+
+    assert mgr.logs_hint == r"%TEMP%\akari-hebb-mem.log"
+    wrapper = mgr._wrapper_script()
+    content = wrapper.read_text(encoding="utf-8")
+    assert r'"%TEMP%\akari-hebb-mem.log"' in content
+    assert r'"%TEMP%\akari-hebb-mem.err"' in content
+    assert r"hebb.log" not in content
+    assert r"hebb.err" not in content
+
+
+def test_stop_kb_sidecar_fails_when_daemon_rejects_or_stays_running(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from akari_mem.daemon_client import DaemonError
+    from hebb.cli.commands import kb as kb_cli
+
+    monkeypatch.setenv("AHM_HOME", str(tmp_path))
+    monkeypatch.setattr(kb_cli.time, "sleep", lambda _s: None)
+
+    # Case 1: Daemon rejects shutdown with HTTP error and remains running
+    class _RejectingClient:
+        def __init__(self, host: str = "127.0.0.1", port: int = 37801, auto_spawn: bool = True, **_k: Any) -> None:
+            self.base_url = f"http://{host}:{port}"
+
+        def is_running(self, timeout: float = 2.0) -> bool:
+            return True
+
+        def shutdown(self) -> dict[str, Any]:
+            raise DaemonError("HTTP 500 on POST /shutdown: internal error")
+
+    monkeypatch.setattr("akari_mem.daemon_client.DaemonClient", _RejectingClient)
+    runner = CliRunner()
+    res1 = runner.invoke(kb_cli.kb_cmd, ["stop"])
+    assert res1.exit_code != 0
+    assert "stopped" not in res1.output.lower()
+    assert "rejected shutdown" in res1.output.lower()
+
+    # Case 2: shutdown() returns ok, but daemon stays hung past wait window
+    class _StuckClient:
+        def __init__(self, host: str = "127.0.0.1", port: int = 37801, auto_spawn: bool = True, **_k: Any) -> None:
+            self.base_url = f"http://{host}:{port}"
+
+        def is_running(self, timeout: float = 2.0) -> bool:
+            return True
+
+        def shutdown(self) -> dict[str, Any]:
+            return {"status": "shutting_down"}
+
+    monkeypatch.setattr("akari_mem.daemon_client.DaemonClient", _StuckClient)
+    with pytest.raises(Exception, match="did not stop"):
+        kb_cli.stop_kb_sidecar(wait_seconds=0.0)
+
+    # Case 3: Connection drops during shutdown() but daemon actually stops -> succeeds cleanly
+    class _DropOnShutdownClient:
+        def __init__(self, host: str = "127.0.0.1", port: int = 37801, auto_spawn: bool = True, **_k: Any) -> None:
+            self.base_url = f"http://{host}:{port}"
+            self._running = True
+
+        def is_running(self, timeout: float = 2.0) -> bool:
+            return self._running
+
+        def shutdown(self) -> dict[str, Any]:
+            self._running = False
+            raise DaemonError("Daemon unreachable on POST /shutdown: RemoteDisconnected")
+
+    monkeypatch.setattr("akari_mem.daemon_client.DaemonClient", _DropOnShutdownClient)
+    was_running, url = kb_cli.stop_kb_sidecar(wait_seconds=0.1)
+    assert was_running is True
+    assert url == "http://127.0.0.1:37801"
+
+
+def test_kb_backup_handles_oserror_as_click_exception(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from akari_mem import backup as backup_mod
+    from hebb.cli.commands import kb as kb_cli
+
+    monkeypatch.setenv("AHM_HOME", str(tmp_path))
+    monkeypatch.delenv("AKARI_MEM_HOME", raising=False)
+    monkeypatch.delenv("AKARI_MEM_DATA_DIR", raising=False)
+
+    db_path = tmp_path / "knowledge" / "data" / "akari-mem.db"
+    _create_minimal_akari_db(db_path)
+
+    # Real create_backup() fails in out_dir.mkdir() when a parent component is a regular file
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("file", encoding="utf-8")
+    runner = CliRunner()
+    real_res = runner.invoke(kb_cli.kb_cmd, ["backup", "--output", str(blocking_file / "nested")])
+    assert real_res.exit_code != 0
+    assert isinstance(real_res.exception, SystemExit)
+    assert "backup failed" in real_res.output.lower()
+
+    # Also handle PermissionError from create_backup cleanly
+    def fake_create_backup(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise PermissionError("Read-only file system")
+
+    monkeypatch.setattr(backup_mod, "create_backup", fake_create_backup)
+
+    res = runner.invoke(kb_cli.kb_cmd, ["backup", "--output", str(tmp_path / "blocked")])
+    assert res.exit_code != 0
+    assert res.exception is not None
+    assert isinstance(res.exception, SystemExit)
+    assert "backup failed" in res.output.lower()
+    assert "read-only file system" in res.output.lower()
 
 
 # ---------------------------------------------------------------------------
