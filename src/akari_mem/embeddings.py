@@ -34,8 +34,27 @@ def _default_hf_cache_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
 
 
+def ensure_hf_hub_compat() -> None:
+    """Restore ``huggingface_hub.utils.httpx`` when missing in huggingface-hub >= 1.16.
+
+    ``datasets<=5.2`` (pulled in by dev/eval extras) imports ``httpx`` from
+    ``huggingface_hub.utils`` during ``sentence_transformers`` import. Without
+    this shim, importing ``sentence_transformers`` raises ``ImportError`` and
+    silently degrades local PyTorch MPS/CUDA embedding/reranking.
+    """
+    try:
+        import httpx
+        import huggingface_hub.utils as hf_utils
+
+        if not hasattr(hf_utils, "httpx"):
+            hf_utils.httpx = httpx  # type: ignore[attr-defined]
+    except ImportError:
+        pass
+
+
 def _has_torch_st() -> bool:
     """Return True if both torch and sentence_transformers are importable."""
+    ensure_hf_hub_compat()
     try:
         import sentence_transformers  # noqa: F401
         import torch  # noqa: F401
@@ -170,6 +189,7 @@ class LocalEmbeddingProvider(EmbeddingProvider):
                 f"Loading local embedding model: {self._model_name} "
                 f"(path={resolved_path}) on device={device}, dtype={dtype_name} ..."
             )
+            ensure_hf_hub_compat()
             try:
                 from sentence_transformers import SentenceTransformer
             except ImportError:

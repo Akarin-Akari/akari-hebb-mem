@@ -15,6 +15,79 @@
 
 ---
 
+## Akari Hebb Mem v2 (Hebb Fork + Akari-Mem Sidecar)
+
+**Akari Hebb Mem v2** unites Hebb Mind's episodic/consolidation memory loop with the vendored **Akari-Mem** structured knowledge-base sidecar in one repository, sharing a single local embedding process (`BAAI/bge-m3` on Apple Silicon MPS / CUDA / ONNX) and providing unified federated recall across Claude Code, Codex, Antigravity, REST, and MCP.
+
+### Architecture Overview
+
+- **Single repository, two Python packages**: `src/hebb` (Hebb Mind server, hooks, CLI, MCP) and `src/akari_mem` (Akari-Mem knowledge sidecar daemon, SQLite FTS5 + ChromaDB store, reranker, hot backup, MCP).
+- **Strict one-way dependency (`hebb -> akari_mem`)**: `hebb` calls `akari_mem` over loopback HTTP (`POST /embed` via `KnowledgeEmbedder`, federated `GET /search` & `/deep`) and invokes `akari_mem` management utilities from the `ahm kb` CLI. `src/akari_mem` never imports `hebb`.
+- **Zero sandbox locks**: The knowledge store runs as a local loopback sidecar daemon with fast SQLite + FTS5 writes and asynchronous ChromaDB vector indexing (`pending` queue), eliminating embedded file-lock contention across concurrent CLI/MCP/hook processes.
+
+```mermaid
+flowchart LR
+    Clients["Claude Code / Codex / Antigravity Hooks & MCP"]
+    Hebb["Hebb Server (src/hebb)<br/>127.0.0.1:18321<br/>SQLite + sqlite-vec"]
+    KB["Akari-Mem Sidecar (src/akari_mem)<br/>127.0.0.1:37801<br/>SQLite FTS5 + ChromaDB + MPS BGE-M3"]
+    MLX["Local MLX LLMs<br/>18080 (Observer 4B) / 18081 (Consolidation 9B)"]
+
+    Clients --> Hebb
+    Clients --> KB
+    Hebb -->|"POST /embed (KnowledgeEmbedder)<br/>Federated recall"| KB
+    Hebb -->|"Observer & consolidation"| MLX
+```
+
+### Default Ports, Directories & Environment Overrides
+
+| Component | Default Port / Path | Override Variables |
+|---|---|---|
+| Unified root | `~/.akari-hebb-mem/` | `AHM_HOME` |
+| Hebb memory home | `~/.akari-hebb-mem/memory` (`hebb.json`, `hebb.db`) | `HEBB_HOME` > `AHM_HOME/memory` |
+| Akari-Mem knowledge home | `~/.akari-hebb-mem/knowledge` (`config.json`, `data/akari-mem.db`) | `AKARI_MEM_HOME` > `AHM_HOME/knowledge`; `AKARI_MEM_DATA_DIR` for data dir |
+| Hebb Mind HTTP API | `127.0.0.1:18321` | `HEBB_URL` (client target) or `port` in `hebb.json` |
+| Akari-Mem sidecar HTTP API | `127.0.0.1:37801` | `AKARI_MEM_PORT` / `AKARI_MEM_URL` or `daemon.port` in `config.json` |
+| Local MLX Observer / Consolidation | `127.0.0.1:18080` (4B) / `127.0.0.1:18081` (9B) | `observer_llm_base_url` / `llm_base_url` in `hebb.json` |
+
+Precedence for path resolution: explicit component env var (`HEBB_HOME`, `AKARI_MEM_HOME`, `AKARI_MEM_DATA_DIR`) > `AHM_HOME/{memory,knowledge}` > `~/.akari-hebb-mem/{memory,knowledge}`.
+
+### CLI Commands (`ahm`)
+
+```bash
+# Sidecar knowledge base lifecycle & maintenance
+ahm kb start                   # Start the Akari-Mem sidecar daemon
+ahm kb stop                    # Stop the sidecar cleanly
+ahm kb status                  # Read-only health, device, embedding/reranker, pending queue
+ahm kb logs [-n 50] [--warmup] # Tail daemon-stderr.log or warmup.log
+ahm kb backup [-o DIR]         # Create & SHA-256 verify a hot SQLite snapshot
+ahm kb migrate [--source DB]   # Import claude-mem observations (requires sidecar stopped)
+ahm kb rebuild                 # Rebuild ChromaDB vectors from SQLite (sidecar stopped)
+ahm kb rebuild-fts             # Rebuild FTS5 jieba index (sidecar stopped)
+
+# Combined Hebb + sidecar service & diagnostics
+ahm service start --with-kb    # Start Hebb server and Akari-Mem sidecar together
+ahm service stop --with-kb     # Stop Hebb server and Akari-Mem sidecar together
+ahm status                     # Show Hebb service, scheduler, and sidecar status
+ahm doctor                     # Verify Python, config, embeddings, Hebb, and sidecar health
+```
+
+For REST callers, `POST /api/v1/search` queries Hebb by default (`"include_knowledge": false`) and enables federated Hebb + Akari-Mem retrieval on demand with `"include_knowledge": true`.
+
+### MCP Setup & Migration Options
+
+Two macOS stdio MCP launcher scripts live in the repository root and automatically honor `HEBB_HOME` / `AKARI_MEM_HOME` / `AHM_HOME`:
+
+- **`./run-macos-hebb-mcp.sh`** — launches `ahm-hebb-mcp` (`hebb.mcp.server`) for Hebb Mind memory tools (`write_memory`, `search_memory`, `consolidate`, `ingest_conversation`).
+- **`./run-macos-kb-mcp.sh`** — launches `ahm-kb-mcp` (`akari_mem.server`) for direct Akari-Mem knowledge tools (`quick_search`, `search_memory`, `get_memory`, `save_memory`, `update_memory`, `list_memories`, `delete_memory`, `get_stats`).
+
+**Seamless migration from v1 setups (`~/.hebb` / standalone `akari-mem-mcp`)**:
+
+1. **Zero-copy coexistence (point at existing stores)**: Set `HEBB_HOME=~/.hebb`, `HEBB_URL=http://127.0.0.1:8321`, `AKARI_MEM_HOME=<existing-kb-dir>`, and `AKARI_MEM_DATA_DIR=<existing-data-dir>` (or `akari_mem_url` / `akari_mem_db_path` in `hebb.json`) to connect v2 clients to existing stores without moving files.
+2. **Copy into unified v2 layout**: Copy `hebb.db` + `hebb.json` into `~/.akari-hebb-mem/memory/`, copy `akari-mem.db` + `chroma/` into `~/.akari-hebb-mem/knowledge/data/` with `config/akari-mem.example.json` copied to `~/.akari-hebb-mem/knowledge/config.json`, then run `ahm service start --with-kb` and `ahm doctor`.
+3. **Import legacy observations**: Run `ahm kb stop && ahm kb migrate --source <claude-mem.db>` to ingest historical `claude-mem` records, or `ahm kb backup` before cutover to create a SHA-256 verified snapshot.
+
+---
+
 Hebb Mind gives AI agents a neuroscience-inspired memory loop — **encode → replay → consolidate → forget**. A `pipx install` and one command stand up a local REST + MCP endpoint: SQLite for storage, sentence-transformers for embedding, NetworkX for the tag graph. **Zero external services** — bring an LLM key only when you want consolidation to do its work.
 
 

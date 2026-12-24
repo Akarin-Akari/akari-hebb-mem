@@ -912,6 +912,69 @@ def test_kb_backup_handles_oserror_as_click_exception(monkeypatch: pytest.Monkey
     assert "read-only file system" in res.output.lower()
 
 
+def test_doctor_model_check_accepts_knowledge_and_api_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rich.table import Table
+
+    from hebb.cli.commands import doctor as doctor_cli
+    from hebb.config.settings import Settings
+
+    def _boom(_model: str) -> bool:
+        raise AssertionError("is_model_cached should not be called for remote/knowledge providers")
+
+    monkeypatch.setattr(doctor_cli, "is_model_cached", _boom)
+
+    kb_table = Table()
+    kb_table.add_column("Check")
+    kb_table.add_column("Status")
+    kb_table.add_column("Details")
+    doctor_cli._add_model_check(
+        kb_table,
+        Settings(
+            embedding_enabled=True,
+            embedding_provider="knowledge",
+            embedding_model="BAAI/bge-m3",
+            embedding_dim=1024,
+            akari_mem_url="http://127.0.0.1:37801",
+        ),
+    )
+    assert kb_table.columns[1]._cells == ["[OK]"]
+    assert "knowledge sidecar" in str(kb_table.columns[2]._cells[0])
+    assert "37801" in str(kb_table.columns[2]._cells[0])
+
+    api_table = Table()
+    api_table.add_column("Check")
+    api_table.add_column("Status")
+    api_table.add_column("Details")
+    doctor_cli._add_model_check(
+        api_table,
+        Settings(
+            embedding_enabled=True,
+            embedding_provider="api",
+            embedding_model="text-embedding-3-small",
+            embedding_dim=1536,
+        ),
+    )
+    assert api_table.columns[1]._cells == ["[OK]"]
+    assert "api" in str(api_table.columns[2]._cells[0])
+
+
+def test_hebb_device_ensure_hf_hub_compat_restores_missing_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    import httpx
+
+    from hebb.utils.device import ensure_hf_hub_compat
+
+    fake_hf_pkg = types.ModuleType("huggingface_hub")
+    fake_hf_utils = types.ModuleType("huggingface_hub.utils")
+    fake_hf_pkg.utils = fake_hf_utils  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf_pkg)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.utils", fake_hf_utils)
+    assert not hasattr(fake_hf_utils, "httpx")
+    ensure_hf_hub_compat()
+    assert getattr(fake_hf_utils, "httpx", None) is httpx
+
+
 # ---------------------------------------------------------------------------
 # 4. macOS MCP Launcher Scripts
 # ---------------------------------------------------------------------------

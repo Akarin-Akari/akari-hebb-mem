@@ -74,10 +74,11 @@ class LocalReranker:
             # downloads and CrossEncoder raises.
             os.environ.pop("HF_HUB_OFFLINE", None)
 
+        from hebb.utils.device import device_model_kwargs, ensure_hf_hub_compat
+
+        ensure_hf_hub_compat()
         from sentence_transformers import CrossEncoder
         from torch.nn import Sigmoid
-
-        from hebb.utils.device import device_model_kwargs
 
         model_kwargs = device_model_kwargs()
         try:
