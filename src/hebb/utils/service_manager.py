@@ -594,8 +594,8 @@ class WindowsTaskManager(ServiceManager):
     @property
     def logs_hint(self) -> str:
         # Windows Task Scheduler does not capture stdout/stderr by default;
-        # _serve writes to %TEMP%\hebb.log via the wrapper script below.
-        return r"%TEMP%\hebb.log"
+        # _serve writes to %TEMP%\akari-hebb-mem.log via the wrapper script below.
+        return rf"%TEMP%\{SERVICE_NAME}.log"
 
     @property
     def manage_hints(self) -> list[str]:
@@ -616,7 +616,7 @@ class WindowsTaskManager(ServiceManager):
         return Path(appdata) / WINDOWS_TASK_NAME
 
     def _wrapper_script(self) -> Path:
-        """A small ``.cmd`` wrapper that captures stdout/stderr to %TEMP%\\hebb.log.
+        """A small ``.cmd`` wrapper that captures stdout/stderr to %TEMP%\\akari-hebb-mem.log.
 
         Pins ``HEBB_HOME`` (cwd-independent) and ``cd``s into the home so the
         daemon's DB location does not depend on where install ran.
@@ -637,7 +637,7 @@ class WindowsTaskManager(ServiceManager):
             path_line = f'set "PATH={venv_scripts};%PATH%"\r\n'
         wrapper.write_text(
             f'@echo off\r\nset "HEBB_HOME={home}"\r\n{path_line}cd /d "{home}"\r\n'
-            f'{quoted} 1>"%TEMP%\\hebb.log" 2>"%TEMP%\\hebb.err"\r\n'
+            f'{quoted} 1>"%TEMP%\\{SERVICE_NAME}.log" 2>"%TEMP%\\{SERVICE_NAME}.err"\r\n'
         )
         return wrapper
 
