@@ -354,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--method", required=True)
     parser.add_argument("--grace", type=float, default=30.0)
     parser.add_argument("--home", required=True)
-    parser.add_argument("--port", type=int, default=8321)
+    parser.add_argument("--port", type=int, default=18321)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 

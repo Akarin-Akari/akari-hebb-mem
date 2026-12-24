@@ -7,13 +7,13 @@ behind a single :class:`ServiceManager` interface.
 Permissions
 -----------
 Default scope is ``user`` — never requires admin/sudo:
-  * macOS:   ``~/Library/LaunchAgents/com.hebb.server.plist`` (LaunchAgent)
-  * Linux:   ``~/.config/systemd/user/hebb.service`` (systemd --user unit)
-  * Windows: per-user Scheduled Task ``HebbMind`` (interactive logon trigger)
+  * macOS:   ``~/Library/LaunchAgents/com.akari-hebb-mem.server.plist`` (LaunchAgent)
+  * Linux:   ``~/.config/systemd/user/akari-hebb-mem.service`` (systemd --user unit)
+  * Windows: per-user Scheduled Task ``AkariHebbMem`` (interactive logon trigger)
 
 Scope ``system`` enables system-wide auto-start and requires elevation:
-  * macOS:   ``/Library/LaunchDaemons/com.hebb.server.plist`` (root)
-  * Linux:   ``/etc/systemd/system/hebb.service`` (sudo)
+  * macOS:   ``/Library/LaunchDaemons/com.akari-hebb-mem.server.plist`` (root)
+  * Linux:   ``/etc/systemd/system/akari-hebb-mem.service`` (sudo)
   * Windows: SYSTEM-account Scheduled Task (admin)
 """
 
@@ -33,9 +33,9 @@ from hebb.utils.cli_paths import hebb_command as _hebb_argv
 
 Scope = Literal["user", "system"]
 
-SERVICE_LABEL = "com.hebb.server"
-SERVICE_NAME = "hebb"
-WINDOWS_TASK_NAME = "HebbMind"
+SERVICE_LABEL = "com.akari-hebb-mem.server"
+SERVICE_NAME = "akari-hebb-mem"
+WINDOWS_TASK_NAME = "AkariHebbMem"
 
 
 @dataclass(frozen=True)
@@ -105,7 +105,8 @@ def resolve_service_home(explicit: str | Path | None = None) -> Path:
     Priority:
         1. *explicit* (e.g. the ``--home`` install option)
         2. ``HEBB_HOME`` environment variable
-        3. ``~/.hebb`` (the global default)
+        3. ``<AHM_HOME>/memory`` when ``AHM_HOME`` environment variable is set
+        4. ``~/.akari-hebb-mem/memory`` (the global default)
 
     Args:
         explicit: An explicit home path (``--home``), or ``None``.
@@ -117,10 +118,13 @@ def resolve_service_home(explicit: str | Path | None = None) -> Path:
     """
     if explicit:
         return Path(explicit).expanduser().resolve()
-    env_home = os.environ.get("HEBB_HOME")
+    env_home = os.environ.get("HEBB_HOME", "").strip()
     if env_home:
         return Path(env_home).expanduser().resolve()
-    return (Path.home() / ".hebb").resolve()
+    ahm_home = os.environ.get("AHM_HOME", "").strip()
+    if ahm_home:
+        return (Path(ahm_home).expanduser() / "memory").resolve()
+    return (Path.home() / ".akari-hebb-mem" / "memory").resolve()
 
 
 # ---------------------------------------------------------------------------
@@ -271,7 +275,7 @@ class LaunchdManager(ServiceManager):
 
     @property
     def logs_hint(self) -> str:
-        return "tail -f /tmp/hebb.log /tmp/hebb.err"
+        return "tail -f /tmp/akari-hebb-mem.log /tmp/akari-hebb-mem.err"
 
     @property
     def manage_hints(self) -> list[str]:
@@ -310,9 +314,9 @@ class LaunchdManager(ServiceManager):
   <key>ThrottleInterval</key>
   <integer>30</integer>
   <key>StandardOutPath</key>
-  <string>/tmp/hebb.log</string>
+  <string>/tmp/akari-hebb-mem.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/hebb.err</string>
+  <string>/tmp/akari-hebb-mem.err</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
@@ -609,7 +613,7 @@ class WindowsTaskManager(ServiceManager):
     def _wrapper_dir(self) -> Path:
         """Directory holding the ``.cmd`` wrapper and task XML."""
         appdata = os.environ.get("LOCALAPPDATA") or str(Path.home())
-        return Path(appdata) / "HebbMind"
+        return Path(appdata) / WINDOWS_TASK_NAME
 
     def _wrapper_script(self) -> Path:
         """A small ``.cmd`` wrapper that captures stdout/stderr to %TEMP%\\hebb.log.

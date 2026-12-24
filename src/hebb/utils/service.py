@@ -24,7 +24,7 @@ def resolve_base_url() -> str:
     Resolution order:
       1. ``HEBB_URL`` env var (for remote services)
       2. ``hebb.json`` config file (found by walking up from cwd)
-      3. Default: ``http://localhost:8321``
+      3. Default: ``http://localhost:18321``
     """
     url = os.environ.get("HEBB_URL")
     if url:
@@ -37,7 +37,7 @@ def resolve_base_url() -> str:
         host = "127.0.0.1" if s.host in ("0.0.0.0", "") else s.host
         return f"http://{host}:{s.port}"
     except Exception:
-        return "http://localhost:8321"
+        return "http://localhost:18321"
 
 
 def is_server_running(url: str | None = None, *, timeout: float = 3.0) -> bool:

@@ -41,7 +41,8 @@ def test_resolve_service_home_env_over_default(tmp_path: Path, monkeypatch: pyte
 
 def test_resolve_service_home_default_is_dot_hebb(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HEBB_HOME", raising=False)
-    assert sm.resolve_service_home(None) == (Path.home() / ".hebb").resolve()
+    monkeypatch.delenv("AHM_HOME", raising=False)
+    assert sm.resolve_service_home(None) == (Path.home() / ".akari-hebb-mem" / "memory").resolve()
 
 
 def test_launchd_plist_pins_hebb_home_independent_of_cwd(tmp_path: Path) -> None:
@@ -159,7 +160,7 @@ def test_launchd_keepalive_is_conditional(tmp_path: Path) -> None:
 
 
 def test_launchd_reinstall_different_home_conflicts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    plist_path = tmp_path / "com.hebb.server.plist"
+    plist_path = tmp_path / "com.akari-hebb-mem.server.plist"
     old_home = tmp_path / "old-home"
     new_home = tmp_path / "new-home"
 
@@ -177,7 +178,7 @@ def test_launchd_reinstall_different_home_conflicts(tmp_path: Path, monkeypatch:
 
 
 def test_registered_home_round_trips(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    plist_path = tmp_path / "com.hebb.server.plist"
+    plist_path = tmp_path / "com.akari-hebb-mem.server.plist"
     home = tmp_path / "home"
     mgr = sm.LaunchdManager(scope="user", home=home)
     monkeypatch.setattr(type(mgr), "install_path", property(lambda self: plist_path))
@@ -188,7 +189,7 @@ def test_registered_home_round_trips(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_systemd_registered_home_round_trips(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     mgr = sm.SystemdManager(scope="user", home=home)
-    unit_path = tmp_path / "hebb.service"
+    unit_path = tmp_path / "akari-hebb-mem.service"
     unit_path.write_text(mgr._unit())
     monkeypatch.setattr(type(mgr), "install_path", property(lambda self: unit_path))
     assert mgr._registered_home() == str(home)

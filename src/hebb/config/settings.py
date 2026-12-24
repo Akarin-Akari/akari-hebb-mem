@@ -204,7 +204,11 @@ class Settings(BaseModel):
         "no authentication, so remote exposure (e.g. 0.0.0.0) is an explicit opt-in and should be "
         "paired with a firewall/reverse proxy.",
     )
-    port: int = Field(default=8321)
+    port: int = Field(default=18321)
+    manage_kb_with_service: bool = Field(
+        default=False,
+        description="Also start/stop/restart the Akari-Mem knowledge sidecar during service lifecycle commands",
+    )
 
     # Scheduler
     consolidation_time: str = Field(

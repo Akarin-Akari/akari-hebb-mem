@@ -20,6 +20,7 @@ from typing import Literal
 import hebb
 
 PACKAGE_NAME = "hebb-mind"
+_EDITABLE_PACKAGE_NAMES = ("akari-hebb-mem", PACKAGE_NAME)
 
 Method = Literal["editable", "pipx", "uv-tool", "pip", "system", "unknown"]
 
@@ -55,36 +56,38 @@ class UpgradeCommand:
 
 
 def _is_editable_install() -> bool:
-    """Return True when ``hebb-mind`` is installed editable / from a dev tree.
+    """Return True when ``akari-hebb-mem`` or ``hebb-mind`` is installed editable / from a dev tree.
 
     Authoritative signal is PEP 610 ``direct_url.json`` (written with the
     ``editable`` flag by ``pip install -e``); the git-tree heuristic is a
     fallback for environments that lack that metadata.
     """
-    try:
-        dist = Distribution.from_name(PACKAGE_NAME)
-        raw = dist.read_text("direct_url.json")
-        if raw:
-            data = json.loads(raw)
-            if isinstance(data, dict) and data.get("dir_info", {}).get("editable") is True:
-                return True
-    except Exception:
-        pass
+    for pkg_name in _EDITABLE_PACKAGE_NAMES:
+        try:
+            dist = Distribution.from_name(pkg_name)
+            raw = dist.read_text("direct_url.json")
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, dict) and data.get("dir_info", {}).get("editable") is True:
+                    return True
+        except Exception:
+            pass
     try:
         pkg_dir = Path(hebb.__file__).resolve().parent  # .../src/hebb
         for parent in pkg_dir.parents:
             pp = parent / "pyproject.toml"
             if not pp.is_file():
                 continue
-            # Only a *hebb-mind* source tree counts — a user venv nested inside
-            # an unrelated project (its own pyproject.toml above site-packages)
-            # must NOT be misread as editable. Matching the package name avoids
-            # both that false-positive and the ``.git``-deleted false-negative.
+            # Only an ``akari-hebb-mem`` or ``hebb-mind`` source tree counts — a
+            # user venv nested inside an unrelated project (its own pyproject.toml
+            # above site-packages) must NOT be misread as editable. Matching the
+            # package name avoids both that false-positive and the ``.git``-deleted
+            # false-negative.
             try:
                 text = pp.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            if 'name = "hebb-mind"' in text or "name = 'hebb-mind'" in text:
+            if any(f'name = "{pkg}"' in text or f"name = '{pkg}'" in text for pkg in _EDITABLE_PACKAGE_NAMES):
                 return True
     except Exception:
         pass
@@ -105,9 +108,9 @@ def _classify_executable() -> Method:
     if (venv_root / "uv-receipt.toml").is_file():
         return "uv-tool"
     norm = str(Path(sys.executable).resolve()).replace("\\", "/").lower()
-    if "pipx/venvs/hebb-mind" in norm:
+    if any(f"pipx/venvs/{pkg}" in norm for pkg in _EDITABLE_PACKAGE_NAMES):
         return "pipx"
-    if "uv/tools/hebb-mind" in norm:
+    if any(f"uv/tools/{pkg}" in norm for pkg in _EDITABLE_PACKAGE_NAMES):
         return "uv-tool"
     return "pip"
 

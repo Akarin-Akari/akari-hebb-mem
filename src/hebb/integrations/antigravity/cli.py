@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any
 
 import click
 
 from hebb.utils.cli_paths import hebb_command, shell_quote
+from hebb.utils.service_manager import resolve_service_home
 
 _HOOK_KEY = "hebb-memory"
 _DEFAULT_HOOKS_PATH = Path.home() / ".gemini" / "config" / "hooks.json"
@@ -17,7 +17,7 @@ _DEFAULT_HOOKS_PATH = Path.home() / ".gemini" / "config" / "hooks.json"
 
 def _build_hook_command(subcommand: str) -> str:
     hebb_argv = hebb_command()
-    home = os.environ.get("HEBB_HOME") or str(Path.home() / ".hebb")
+    home = str(resolve_service_home())
     if hebb_argv[0] == "/usr/bin/env":
         argv = [*hebb_argv[:1], f"HEBB_HOME={home}", *hebb_argv[1:], "antigravity", subcommand]
     else:
