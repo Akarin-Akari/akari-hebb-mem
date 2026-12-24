@@ -16,6 +16,7 @@ import httpx
 
 from hebb.constants import ENGINEERING_PARTITIONS
 from hebb.ingest.noise import strip_noise
+from hebb.integrations._excerpt import extract_progressive_excerpt, format_truncation_hint
 from hebb.integrations._project import detect_project_name
 from hebb.integrations.antigravity.observer import is_domain_compatible, judge_memories, rewrite_query
 from hebb.integrations.antigravity.transcript import (
@@ -56,7 +57,7 @@ _MIN_INJECT_SCORE = 0.55
 _MIN_INJECT_RAW = 0.10
 _OBSERVER_FLOOR_SCORE = 0.25
 _OBSERVER_FLOOR_RAW = 0.01
-_LLM_STEP_TIMEOUT = 4.0
+_LLM_STEP_TIMEOUT = 20.0
 _ABORT_REASONS = frozenset({"ERROR", "USER_CANCELED", "TERMINAL_CUSTOM_HOOK"})
 
 
@@ -80,38 +81,12 @@ def _fast_client(timeout: float) -> httpx.Client | None:
 
 def _extract_progressive_excerpt(content: str, query: str = "", max_chars: int = _MAX_ITEM_CHARS) -> tuple[str, bool]:
     """Return ``(excerpt, truncated)`` using head + query-matched window for long memories."""
-    if len(content) <= max_chars:
-        return content, False
-
-    head_len = min(_HEAD_PREVIEW_CHARS, max_chars // 3)
-    tail_budget = max_chars - head_len - 32
-    tokens = [t for t in _QUERY_TOKEN_RE.findall(query) if len(t) >= 2]
-    best_pos = -1
-    if tokens and tail_budget > 200:
-        search_region = content[head_len:].lower()
-        for tok in tokens:
-            pos = search_region.find(tok.lower())
-            if pos != -1:
-                best_pos = head_len + pos
-                break
-
-    if best_pos == -1 or best_pos <= head_len + 100:
-        cut = content.rfind("\n", head_len, max_chars)
-        slice_end = cut if cut > head_len else max_chars
-        return content[:slice_end].rstrip(), True
-
-    head_cut = content.rfind("\n", 0, head_len)
-    head = content[: head_cut if head_cut > head_len // 2 else head_len].rstrip()
-    win_start = max(head_len, best_pos - tail_budget // 3)
-    nl_start = content.find("\n", win_start, best_pos)
-    if nl_start != -1:
-        win_start = nl_start + 1
-    win_end = min(len(content), win_start + tail_budget)
-    nl_end = content.rfind("\n", best_pos, win_end)
-    if nl_end > win_start + 100:
-        win_end = nl_end
-    snippet = content[win_start:win_end].strip()
-    return f"{head}\n...\n{snippet}", True
+    return extract_progressive_excerpt(
+        content,
+        query=query,
+        max_chars=max_chars,
+        head_preview_chars=_HEAD_PREVIEW_CHARS,
+    )
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -168,11 +143,7 @@ def _format_memory_injection(
         raw_tags = mem.get("tags")
         tags = [str(t) for t in raw_tags[:6]] if isinstance(raw_tags, list) else []
         tag_str = f" tags=[{', '.join(tags)}]" if tags else ""
-        suffix = (
-            f"\n[truncated: {total_chars} chars total;{id_str} — call get_memory if full text needed]"
-            if truncated
-            else ""
-        )
+        suffix = format_truncation_hint(total_chars, mem_id) if truncated else ""
         lines.append(f"[{partition}{id_str}] (score={score:.2f}{tag_str}) {excerpt}{suffix}")
         if len(lines) >= _MAX_INJECT_ITEMS:
             break
@@ -414,7 +385,9 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
     """Two-stage observer recall: domain rewrite -> federated search & domain gate -> judge filter."""
     raw_preview = prompt[:120]
     try:
-        rw = rewrite_query(context, prompt, timeout=_LLM_STEP_TIMEOUT)
+        kb_enabled, settings = _load_federated_settings()
+        llm_timeout = float(getattr(settings, "observer_llm_timeout_seconds", _LLM_STEP_TIMEOUT))
+        rw = rewrite_query(context, prompt, timeout=llm_timeout)
         if rw.status != "ok":
             _log_pre(conversation_id, f"skipped_rewrite_{rw.status}", query=raw_preview, rewrite_ms=rw.elapsed_ms)
             return {}
@@ -431,7 +404,6 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
         search_query = rw.query[:_MAX_QUERY_LEN]
         tracker = _HebbBranchTracker()
         hebb_cwd = cwd if recall_budget(prompt)[2] else None
-        kb_enabled, settings = _load_federated_settings()
         budget = _resolve_hook_budget(11.0, settings)
 
         def _hebb_fetcher() -> list[dict[str, Any]]:
@@ -459,9 +431,10 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
             timeout=budget,
         )
         raw_results, hebb_down, hebb_timed_out, hebb_error = tracker.finalize(results)
+        akari_floor_pool = [r for r in akari_results if _passes_observer_floor(r)]
         federated_meta: dict[str, Any] = {
             "hebb_count": len(results),
-            "kb_count": len(akari_results),
+            "kb_count": len(akari_floor_pool),
             "hebb_down": hebb_down,
         }
         if hebb_timed_out:
@@ -470,7 +443,7 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
             federated_meta["hebb_error"] = hebb_error
 
         is_session_dominant = _is_current_session_dominant(raw_results, results, conversation_id)
-        if is_session_dominant and not akari_results:
+        if is_session_dominant and not akari_floor_pool:
             _log_pre(
                 conversation_id,
                 "skipped_current_session_dominant",
@@ -484,7 +457,7 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
             return {}
 
         floor_pool = [] if is_session_dominant else [r for r in results if _passes_observer_floor(r)]
-        if not floor_pool and not akari_results:
+        if not floor_pool and not akari_floor_pool:
             _log_pre(
                 conversation_id,
                 "skipped_service_down" if hebb_down else "skipped_low_score",
@@ -492,7 +465,7 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
                 domain=rw.domain,
                 rewritten_query=search_query[:120],
                 rewrite_ms=rw.elapsed_ms,
-                candidates=summarize_hits(results, limit=5),
+                candidates=summarize_hits([*results, *akari_results], limit=5),
                 **federated_meta,
             )
             return {}
@@ -504,10 +477,10 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
         ]
         akari_domain_pool = [
             r
-            for r in akari_results
+            for r in akari_floor_pool
             if isinstance(r, dict) and isinstance(r.get("memory"), dict) and is_domain_compatible(rw.domain, r["memory"])
         ]
-        domain_dropped = (len(floor_pool) - len(hebb_domain_pool)) + (len(akari_results) - len(akari_domain_pool))
+        domain_dropped = (len(floor_pool) - len(hebb_domain_pool)) + (len(akari_floor_pool) - len(akari_domain_pool))
         pool = merge_federated_candidates(hebb_domain_pool, akari_domain_pool, max_total=4, per_source_quota=2)
         if not pool:
             _log_pre(
@@ -518,12 +491,12 @@ def _run_observed_recall(prompt: str, context: str, conversation_id: str, cwd: s
                 domain_dropped=domain_dropped,
                 rewritten_query=search_query[:120],
                 rewrite_ms=rw.elapsed_ms,
-                candidates=summarize_hits([*floor_pool, *akari_results], limit=5),
+                candidates=summarize_hits([*floor_pool, *akari_floor_pool], limit=5),
                 **federated_meta,
             )
             return {}
 
-        jd = judge_memories(context, prompt, pool, max_keep=_MAX_INJECT_ITEMS, timeout=_LLM_STEP_TIMEOUT)
+        jd = judge_memories(context, prompt, pool, max_keep=_MAX_INJECT_ITEMS, timeout=llm_timeout)
         cand_summary = summarize_hits(pool, limit=4)
         if jd.status != "ok":
             _log_pre(

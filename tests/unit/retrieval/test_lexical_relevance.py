@@ -151,3 +151,18 @@ def test_query_surface_tokens_drops_stopwords_keeps_content():
     assert "support" in toks
     assert "group" in toks
     assert "the" not in toks and "did" not in toks
+
+
+def test_single_char_cjk_matches_multi_char_sentence_without_loosening_bigrams():
+    """Single-char CJK queries ('茶') must match inside multi-char CJK runs without loosening multi-char bigrams."""
+    assert _rel("茶", "日常喝乌龙茶和白茶") >= 0.99
+    assert _rel("茶", "今天部署了数据库服务") == 0.0
+
+    # Mixed ASCII + single-char CJK computes proximity cleanly (partial coverage differentiates proximity)
+    close = _rel("Rust 茶 咖啡", "Rust 茶偏好")
+    far = _rel("Rust 茶 咖啡", "Rust 工程师写代码并且有很多其他日常活动最后才泡一杯乌龙茶")
+    assert close > far > 0.5
+
+    # Multi-char CJK queries still require bigram overlap (never fall back to unigram char matching)
+    assert _rel("乌龙茶", "乌龟与白茶") == 0.0
+    assert _rel("乌龙茶", "日常喝乌龙茶和白茶") >= 0.99

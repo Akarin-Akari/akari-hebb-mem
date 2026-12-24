@@ -43,6 +43,7 @@ def client(tmp_path: Path):
     with (
         patch("hebb.config.loader.find_config_file", return_value=config_path),
         patch("hebb.server.app.create_embedder", side_effect=_mock_create_embedder),
+        patch("hebb.server.app.create_reranker", return_value=None),
     ):
         from hebb.server.app import create_app
 

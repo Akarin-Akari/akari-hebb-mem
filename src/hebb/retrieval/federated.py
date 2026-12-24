@@ -53,28 +53,53 @@ def _sigmoid(logit: float) -> float:
     return exp_x / (1.0 + exp_x)
 
 
-def _normalize_akari_score(row: dict[str, Any], *, default_score: float) -> float:
+def _normalize_akari_score(
+    row: dict[str, Any],
+    *,
+    default_score: float,
+    is_logit: bool = False,
+) -> float:
     """Normalize raw ``akari_mem`` scores onto Hebb's ``[0.0, 1.0]`` scale.
 
-    - ``rerank_score``: unbounded cross-encoder logit mapped unconditionally via
-      logistic sigmoid (strictly monotonic, no piecewise rank inversion).
+    - ``rerank_score``: ``akari_mem`` ``LocalReranker`` (``CrossEncoder.predict``),
+      ``APIReranker``, and normalized ``OnnxReranker`` emit post-sigmoid
+      probabilities directly in ``[0.0, 1.0]``; those are kept as-is without a
+      second sigmoid. Legacy raw cross-encoder logits (flagged via ``is_logit``,
+      ``rerank_score_scale="logit"``, or values outside ``[0.0, 1.0]``) are
+      mapped monotonically via logistic sigmoid.
     - ``rrf_score``: 2-list k=60 RRF sum in ``(0, 2/61]`` scaled by ``_RRF_MAX_SCORE``
       and clamped to ``[0.0, 1.0]``.
     - ``score`` / ``vec_score``: clamped directly into ``[0.0, 1.0]``.
     """
+    logit_scale = is_logit or str(row.get("rerank_score_scale") or "").strip().lower() == "logit"
     for key in ("rerank_score", "score", "rrf_score", "vec_score"):
         val = row.get(key)
         if not _is_finite_number(val):
             continue
         numeric = float(val)
         if key == "rerank_score":
-            return _sigmoid(numeric)
+            if logit_scale or numeric < 0.0 or numeric > 1.0:
+                return _sigmoid(numeric)
+            return _clamp01(numeric)
         if key == "rrf_score":
             return _clamp01(numeric / _RRF_MAX_SCORE)
         return _clamp01(numeric)
     if _is_finite_number(default_score):
         return _clamp01(float(default_score))
     return 0.60
+
+
+def _batch_has_raw_rerank_logits(rows: Sequence[dict[str, Any]]) -> bool:
+    """Return True if any row in a sidecar batch carries a raw unbounded rerank logit."""
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("rerank_score_scale") or "").strip().lower() == "logit":
+            return True
+        val = row.get("rerank_score")
+        if _is_finite_number(val) and (float(val) < 0.0 or float(val) > 1.0):
+            return True
+    return False
 
 
 def _is_path_denied(path: Path, denied_paths: tuple[Path, ...]) -> bool:
@@ -233,16 +258,24 @@ def _parse_tags(raw_tags: Any) -> list[str]:
     return []
 
 
-def normalize_akari_record(row: dict[str, Any], *, default_score: float = 0.60) -> dict[str, Any]:
+def normalize_akari_record(
+    row: dict[str, Any],
+    *,
+    default_score: float = 0.60,
+    is_logit: bool = False,
+) -> dict[str, Any]:
     """Normalize a raw ``akari_mem`` search hit into a Hebb federated candidate dict.
 
-    Normalizes raw cross-encoder logits (``rerank_score`` via logistic sigmoid),
-    2-list k=60 ``rrf_score`` values, and ``score``/``vec_score`` fields onto
-    Hebb's ``[0.0, 1.0]`` scale.
+    Preserves post-sigmoid ``[0.0, 1.0]`` ``rerank_score`` probabilities directly
+    (avoiding double-sigmoid compression), maps legacy raw logits via logistic
+    sigmoid, scales 2-list k=60 ``rrf_score`` values, and clamps ``score``/``vec_score``
+    onto Hebb's ``[0.0, 1.0]`` scale.
 
     Args:
         row: Raw record dictionary from ``GET /deep`` or read-only SQLite fallback.
         default_score: Score assigned when ``row`` carries no valid numeric score field.
+        is_logit: Set True when the enclosing response batch is known to emit raw
+            unbounded logits rather than ``[0.0, 1.0]`` probabilities.
 
     Returns:
         Candidate dict with bounded ``[0.0, 1.0]`` ``score`` and ``relevance_score``,
@@ -257,7 +290,7 @@ def normalize_akari_record(row: dict[str, Any], *, default_score: float = 0.60) 
 
     project = str(row.get("project") or "").strip()
     tags = _parse_tags(row.get("tags"))
-    score = _normalize_akari_score(row, default_score=default_score)
+    score = _normalize_akari_score(row, default_score=default_score, is_logit=is_logit)
 
     row_id = row.get("id", "")
     return {
@@ -425,13 +458,14 @@ def search_knowledge_sidecar(
             exclude_projects=cleaned_exclusions,
         )
 
+    batch_is_logit = _batch_has_raw_rerank_logits(raw_rows)
     candidates: list[dict[str, Any]] = []
     for idx, row in enumerate(raw_rows):
         project = str(row.get("project") or "").strip()
         if project and project.lower() in excluded_lower:
             continue
         fallback_score = round(max(0.50, _DEFAULT_SQLITE_BASE_SCORE - _SQLITE_RANK_STEP * idx), 4)
-        candidates.append(normalize_akari_record(row, default_score=fallback_score))
+        candidates.append(normalize_akari_record(row, default_score=fallback_score, is_logit=batch_is_logit))
         if len(candidates) >= limit:
             break
     return candidates

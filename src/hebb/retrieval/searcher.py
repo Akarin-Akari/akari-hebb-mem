@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -30,6 +31,8 @@ from hebb.retrieval.scorer import (
 )
 from hebb.retrieval.temporal_boost import parse_query_dates, temporal_boost
 from hebb.storage.base import MemoryStore
+
+logger = logging.getLogger(__name__)
 
 # Recency decay base for ``score = decay ** hours`` (0.693 ≈ a 1-day half-life
 # for the recency signal). This is the SEARCH-path recency weighting and is
@@ -329,11 +332,15 @@ class MemorySearcher:
         # on multi-term Chinese queries) from dropping the true top-30 hits
         # while letting un-reranked tail items slip through. Also require a
         # minimum pure relevance floor so high importance/recency alone cannot
-        # pass completely unrelated queries.
+        # pass completely unrelated queries; conversely allow strong pure
+        # relevance to pass even when recency has decayed on older memories.
         if query.min_score > 0.0:
             rel_floor = query.min_score * 0.5
             results = [
-                r for r in results if r.score >= query.min_score and r.relevance_score >= rel_floor
+                r
+                for r in results
+                if (r.score >= query.min_score or r.relevance_score >= query.min_score)
+                and r.relevance_score >= rel_floor
             ]
 
         # === Phase 1.6: cross-encoder rerank (optional) ===
@@ -342,29 +349,39 @@ class MemorySearcher:
             if query.strict_recall and groups and any(is_engineering(r.memory) for r in results):
                 pool = allocate(results, budget, self.reranker.top_n)
             tail = results[self.reranker.top_n :]
-            rerank_scores = await self.reranker.score(query.query, [r.memory.content for r in pool])
-            log_norm = math.log1p(40.0)
-            for r, raw_s in zip(pool, rerank_scores, strict=False):
-                raw_val = max(0.0, float(raw_s))
-                pre_score = r.score
-                rerank_signal = min(1.0, math.log1p(raw_val * 40.0) / log_norm)
-                # Keep the raw cross-encoder sigmoid on relevance_score so downstream
-                # callers (e.g. hooks) can enforce an absolute relevance threshold.
-                r.relevance_score = raw_val
-                r.score = min(1.0, 0.65 * rerank_signal + 0.35 * pre_score)
-            if query.strict_recall:
-                # Unscored tail entries cannot pass a post-rerank gate.
-                results = sorted(pool[:len(rerank_scores)], key=lambda r: r.score, reverse=True)
-            elif query.min_score:
-                # Explicit raw rerank queries use the sigmoid scale.
-                for r in pool:
-                    r.score = r.relevance_score
-                results = sorted(
-                    (r for r in pool if r.score >= query.min_score * _RERANK_FLOOR_RATIO),
-                    key=lambda r: r.score, reverse=True,
-                ) + tail
-            else:
-                results = sorted(pool, key=lambda r: r.score, reverse=True) + tail
+            rerank_scores: list[float] | None = None
+            try:
+                rerank_scores = await self.reranker.score(query.query, [r.memory.content for r in pool])
+            except Exception:
+                logger.warning("Reranker scoring failed; degrading to pre-rerank hybrid scores", exc_info=True)
+                rerank_scores = None
+            if rerank_scores is not None:
+                log_norm = math.log1p(40.0)
+                for r, raw_s in zip(pool, rerank_scores, strict=False):
+                    raw_val = max(0.0, float(raw_s))
+                    pre_score = r.score
+                    rerank_signal = min(1.0, math.log1p(raw_val * 40.0) / log_norm)
+                    # Keep the raw cross-encoder sigmoid on relevance_score so downstream
+                    # callers (e.g. hooks) can enforce an absolute relevance threshold.
+                    r.relevance_score = raw_val
+                    r.score = min(1.0, 0.65 * rerank_signal + 0.35 * pre_score)
+                if query.strict_recall:
+                    # Unscored tail entries cannot pass a post-rerank gate.
+                    results = sorted(pool[: len(rerank_scores)], key=lambda r: r.score, reverse=True)
+                elif query.min_score:
+                    # Explicit raw rerank queries use the sigmoid scale.
+                    for r in pool:
+                        r.score = r.relevance_score
+                    results = (
+                        sorted(
+                            (r for r in pool if r.score >= query.min_score * _RERANK_FLOOR_RATIO),
+                            key=lambda r: r.score,
+                            reverse=True,
+                        )
+                        + tail
+                    )
+                else:
+                    results = sorted(pool, key=lambda r: r.score, reverse=True) + tail
 
         if query.strict_recall:
             qualified = [r for r in results if r.score >= query.final_min_score]

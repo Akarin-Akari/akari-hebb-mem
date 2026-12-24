@@ -489,7 +489,17 @@ def test_status_and_doctor_display_kb_sidecar_readonly(monkeypatch: pytest.Monke
     def fake_get(url: str, timeout: float = 5.0) -> _FakeResp:
         if url.endswith("/health"):
             return _FakeResp({"status": "ok", "version": "0.3.0"})
-        return _FakeResp({"scheduler": {"running": False}})
+        return _FakeResp(
+            {
+                "scheduler": {"running": False},
+                "rerank": {
+                    "enabled": True,
+                    "provider": "knowledge",
+                    "model": "BAAI/bge-reranker-v2-m3",
+                    "available": True,
+                },
+            }
+        )
 
     class _FakeKBClient:
         def __init__(self, host: str = "127.0.0.1", port: int = 37801, auto_spawn: bool = True, **_k: Any) -> None:
@@ -528,6 +538,8 @@ def test_status_and_doctor_display_kb_sidecar_readonly(monkeypatch: pytest.Monke
     assert doc_res.exit_code == 0, doc_res.output
     assert "37801" in doc_res.output
     assert "sidecar" in doc_res.output.lower() or "knowledge" in doc_res.output.lower()
+    assert "Reranker" in doc_res.output
+    assert "bge-reranker-v2-m3" in doc_res.output
 
 
 def test_service_start_stop_restart_with_kb_flag_and_setting(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -41,3 +41,38 @@ def test_rewrite_query_parses_need_true_and_false(monkeypatch: pytest.MonkeyPatc
     ack = observer.rewrite_query("", "好的，先这样")
     assert ack.need_memory is False
     assert ack.query == ""
+
+
+def test_observer_timeout_setting_and_no_proxy_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Observer LLM uses trust_env=False and respects configurable cold-start timeout (default 15s)."""
+    from unittest.mock import MagicMock
+
+    from hebb.config.settings import Settings
+    from hebb.integrations.antigravity import hooks as agy_hooks
+
+    assert Settings().observer_llm_timeout_seconds == 20.0
+    assert agy_hooks._LLM_STEP_TIMEOUT == 20.0
+
+    fake_resp = MagicMock()
+    fake_resp.raise_for_status.return_value = None
+    fake_resp.json.return_value = {
+        "choices": [{"message": {"content": '{"need": true, "domain": "tech_eng", "query": "Hebb 检索"}'}}]
+    }
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+    fake_client.post.return_value = fake_resp
+
+    seen_client_kwargs: list[dict[str, object]] = []
+
+    def fake_client_cls(**kwargs: object) -> MagicMock:
+        seen_client_kwargs.append(kwargs)
+        return fake_client
+
+    monkeypatch.setattr(observer, "_load_llm_endpoint", lambda: ("http://127.0.0.1:18080/v1", "qwen-4b", "local"))
+    monkeypatch.setattr(observer.httpx, "Client", fake_client_cls)
+
+    decision = observer.rewrite_query("ctx", "Hebb 检索")
+    assert decision.status == "ok"
+    assert seen_client_kwargs == [{"trust_env": False}]
+    assert fake_client.post.call_args.kwargs["timeout"] == 20.0

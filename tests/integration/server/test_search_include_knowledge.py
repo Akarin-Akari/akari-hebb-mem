@@ -428,6 +428,38 @@ async def test_excluded_knowledge_projects_runs_in_worker_thread_and_degrades_gr
 
 
 @pytest.mark.asyncio
+async def test_strict_recall_filters_low_score_sidecar_noise(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When strict_recall=True, irrelevant KB hits (e.g. 1.6e-5) must be dropped by final_min_score."""
+    hebb_hit = _make_hebb_result("hebb-tea", "日常喝乌龙茶和白茶", score=0.88)
+    searcher = AsyncMock()
+    searcher.search.return_value = SearchResponse(results=[hebb_hit], related=[])
+    store = AsyncMock()
+    settings = Settings(recall_final_min_score=0.40)
+
+    monkeypatch.setattr(
+        search_router,
+        "search_knowledge_sidecar",
+        lambda *_a, **_k: [
+            _make_kb_candidate(1, "相关知识库条目", score=0.8994),
+            _make_kb_candidate(2, "无关 Doris 规格", score=1.6e-5),
+            _make_kb_candidate(5, "无关 4474 字白皮书", score=0.0002),
+        ],
+    )
+
+    resp = await search_router.search_memories(
+        query=MemoryQuery(query="茶", top_k=5, strict_recall=True, include_knowledge=True),
+        searcher=searcher,
+        settings=settings,
+        store=store,
+    )
+    returned_ids = [r.memory.id for r in resp.results]
+    assert "hebb-tea" in returned_ids
+    assert "akari:1" in returned_ids
+    assert "akari:2" not in returned_ids
+    assert "akari:5" not in returned_ids
+
+
+@pytest.mark.asyncio
 async def test_search_router_merges_with_fair_quota_backfill_and_dedup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

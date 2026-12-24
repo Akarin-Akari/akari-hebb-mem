@@ -167,6 +167,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # are unaffected.
     if hasattr(embedder, "aclose"):
         await embedder.aclose()
+    if reranker is not None and hasattr(reranker, "aclose"):
+        await reranker.aclose()
     await ctx.close()
     logger.info("Hebb Mind shut down")
 

@@ -140,7 +140,10 @@ class Settings(BaseModel):
     rerank_enabled: bool = Field(
         default=True, description="Cross-encoder rerank after hybrid retrieval (graceful fallback if model unavailable)"
     )
-    rerank_provider: str = Field(default="local", description="'local' (sentence-transformers CrossEncoder)")
+    rerank_provider: str = Field(
+        default="local",
+        description="'local' (sentence-transformers CrossEncoder) or 'knowledge' (akari_mem sidecar)",
+    )
     rerank_model: str = Field(default="BAAI/bge-reranker-base", description="Model name or HF repo id")
     rerank_top_n: int = Field(
         default=30,
@@ -149,10 +152,10 @@ class Settings(BaseModel):
         description="Candidates to rerank before final top_k; auto-bumps searcher overfetch",
     )
 
-    # Relevance floor for strict recall surfaces (Claude Code hook, MCP). Those
-    # The candidate gate precedes reranking. The final gate uses blended scores.
+    # Relevance floor for strict recall surfaces (Claude Code hook, MCP).
+    # The candidate gate precedes reranking; the final gate uses blended scores.
     recall_min_score: float = Field(
-        default=0.8,
+        default=0.55,
         ge=0.0,
         le=1.0,
         description="Minimum candidate score before strict recall reranking",
@@ -193,6 +196,12 @@ class Settings(BaseModel):
     observer_llm_model: str | None = None
     observer_llm_base_url: str | None = None
     observer_llm_api_key: str | None = None
+    observer_llm_timeout_seconds: float = Field(
+        default=20.0,
+        gt=0.0,
+        le=60.0,
+        description="Timeout in seconds for Antigravity observer LLM rewrite/judge steps",
+    )
     llm_model: str | None = Field(default=None, description="LLM model identifier (e.g. openai/gpt-4o-mini)")
     llm_base_url: str | None = Field(default=None, description="Custom LLM API base URL")
     llm_api_key: str | None = Field(default=None, description="LLM provider API key")

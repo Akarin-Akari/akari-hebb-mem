@@ -151,9 +151,14 @@ def _merge_sidecar_results(
     kb_raw: list[dict[str, Any]],
     *,
     top_k: int,
+    min_score: float = 0.0,
 ) -> SearchResponse:
-    """Convert sidecar candidates and merge them with Hebb results via quota-fair federation."""
-    kb_results = [converted for item in kb_raw if (converted := _sidecar_candidate_to_result(item)) is not None]
+    """Convert sidecar candidates, enforce optional score floor, and merge with Hebb results."""
+    kb_results = [
+        converted
+        for item in kb_raw
+        if (converted := _sidecar_candidate_to_result(item)) is not None and converted.score >= min_score
+    ]
     if not kb_results:
         return response
 
@@ -236,7 +241,8 @@ async def search_memories(
             ),
         )
         if kb_raw:
-            response = _merge_sidecar_results(response, kb_raw, top_k=query.top_k)
+            kb_floor = query.final_min_score if query.strict_recall else max(query.final_min_score, query.min_score)
+            response = _merge_sidecar_results(response, kb_raw, top_k=query.top_k, min_score=kb_floor)
     else:
         response = await searcher.search(query)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)

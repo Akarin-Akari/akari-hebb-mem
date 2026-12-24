@@ -123,18 +123,35 @@ def test_observer_preserves_akari_domain_entities_and_judge_checks(monkeypatch: 
 
 
 def test_claude_code_cjk_single_char_recall_preserved(capsys: pytest.CaptureFixture[str]) -> None:
-    """Single-char CJK recall and 2500-char progressive truncation remain preserved."""
+    """Single-char CJK recall and 2500-char progressive disclosure remain preserved."""
     assert cc_recall._is_recall_worthy("茶") is True
     assert cc_recall._is_recall_worthy("hi") is False
     assert cc_recall._is_recall_worthy("rust") is True
     assert cc_recall._MAX_INJECT_CHARS == 2500
 
-    long_text = "x" * 2800
-    cc_recall._emit([{"score": 0.88, "memory": {"partition_id": "akari_mem", "content": long_text, "tags": ["kb"]}}])
+    # Deep anchor past char 3000 must survive progressive disclosure with get_memory hint.
+    head = "渐进式披露技术白皮书摘要\n" + ("背景章节说明内容。\n" * 60)
+    filler = "常规架构讨论段落内容。\n" * 220
+    anchor_block = "\n核心锚点：QUANTUM_ANCHOR_7788 要求在长文本注入时保留锚点窗口并提示调用 get_memory。\n"
+    tail = "附录补充材料。\n" * 40
+    long_text = head + filler + anchor_block + tail
+    assert len(long_text) > 3500
+    assert long_text.index("QUANTUM_ANCHOR_7788") > 2500
+
+    cc_recall._emit(
+        [
+            {
+                "score": 0.88,
+                "memory": {"id": "akari:5", "partition_id": "akari_mem", "content": long_text, "tags": ["kb"]},
+            }
+        ],
+        query="QUANTUM_ANCHOR_7788 渐进式披露",
+    )
     out = capsys.readouterr().out
     assert '<cross-session-memory source="hebb" count="1">' in out
-    assert ("x" * 2500 + "...") in out
-    assert ("x" * 2501) not in out
+    assert "渐进式披露技术白皮书摘要" in out
+    assert "QUANTUM_ANCHOR_7788" in out
+    assert f"[truncated: {len(long_text)} chars total; id=akari:5 — call get_memory if full text needed]" in out
 
 
 def test_antigravity_session_start_invokes_federated_recall(
@@ -417,6 +434,52 @@ def test_claude_code_hebb_offline_sidecar_resilience(
     out_prompt = capsys.readouterr().out
     assert '<cross-session-memory source="hebb" count="1">' in out_prompt
     assert "用户喜欢每天下午泡一杯茶" in out_prompt
+
+
+def test_claude_code_and_codex_filter_low_score_kb_noise(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Claude Code and Codex hooks drop irrelevant KB hits below recall_final_min_score (e.g. 1.6e-5)."""
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "1")
+    monkeypatch.setattr(cc_recall, "write_audit_event", lambda *_a, **_k: None)
+
+    hebb_payload = {
+        "results": [
+            {
+                "score": 0.88,
+                "relevance_score": 0.88,
+                "memory": {
+                    "id": "h1",
+                    "partition_id": "mem_preference",
+                    "content": "日常喝乌龙茶和白茶",
+                    "tags": ["tea"],
+                    "metadata": {"session_id": "other"},
+                },
+            }
+        ]
+    }
+    noisy_kb = [
+        normalize_akari_record({"id": 2, "title": "Doris", "text": "无关规格", "rerank_score": 1.6e-5}),
+        normalize_akari_record({"id": 5, "title": "白皮书", "text": "无关长文", "rerank_score": 0.0002}),
+    ]
+
+    monkeypatch.setattr(cc_recall, "get_client", lambda timeout=5, **_k: _FakeHebbClient(hebb_payload))
+    monkeypatch.setattr(cc_recall, "read_hook_input", lambda: {"session_id": "s-cur", "prompt": "茶", "cwd": str(tmp_path)})
+    monkeypatch.setattr(
+        cc_recall,
+        "federated_recall",
+        lambda _q, hebb_fetcher, **_k: (hebb_fetcher(), noisy_kb),
+    )
+
+    codex_recall.handle_prompt()
+    out = capsys.readouterr().out
+    assert '<cross-session-memory source="hebb" count="1">' in out
+    assert "日常喝乌龙茶和白茶" in out
+    assert "无关规格" not in out
+    assert "无关长文" not in out
 
 
 def test_codex_session_start_and_prompt_federated_passthrough(

@@ -230,6 +230,41 @@ def _min_cover_span(position_lists: list[list[int]]) -> int:
     return best
 
 
+def _index_content_positions(text: str) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+    """Build position maps for standard content tokens and CJK unigrams.
+
+    Multi-character CJK runs emit bigrams into ``positions`` (preserving bigram
+    precision for multi-char CJK queries) while also indexing each CJK character
+    into ``cjk_unigrams`` so single-character CJK query terms (e.g. ``"茶"``
+    against ``"日常喝乌龙茶和白茶"``) match cleanly with accurate proximity spans.
+    """
+    positions: dict[str, list[int]] = {}
+    cjk_unigrams: dict[str, list[int]] = {}
+    pos = 0
+    low = text.lower()
+    for w in _WORD_RE.findall(low):
+        if w.isdigit():
+            positions.setdefault(w, []).append(pos)
+            pos += 1
+        elif len(w) >= _MIN_TERM_LEN and w not in _STOP_WORDS:
+            positions.setdefault(_stem(w), []).append(pos)
+            pos += 1
+    for run in _CJK_RUN_RE.findall(text):
+        if len(run) == 1:
+            positions.setdefault(run, []).append(pos)
+            cjk_unigrams.setdefault(run, []).append(pos)
+            pos += 1
+        else:
+            run_start = pos
+            n_bigrams = len(run) - 1
+            for i in range(n_bigrams):
+                positions.setdefault(run[i : i + 2], []).append(run_start + i)
+            for idx, ch in enumerate(run):
+                cjk_unigrams.setdefault(ch, []).append(run_start + min(idx, n_bigrams - 1))
+            pos += n_bigrams
+    return positions, cjk_unigrams
+
+
 def lexical_relevance(lq: LexicalQuery, content: str) -> float:
     """Absolute [0, 1] relevance of ``content`` to the parsed query.
 
@@ -246,11 +281,10 @@ def lexical_relevance(lq: LexicalQuery, content: str) -> float:
         return 0.0
 
     # Ordered tokens → positions per stem. Positions drive the proximity lift;
-    # the keys double as the membership set for coverage.
-    doc_tokens = _content_tokens(content)
-    positions: dict[str, list[int]] = {}
-    for i, tok in enumerate(doc_tokens):
-        positions.setdefault(tok, []).append(i)
+    # the keys double as the membership set for coverage. CJK unigrams are kept
+    # separately so single-char CJK queries match inside multi-char CJK runs
+    # without loosening multi-char CJK bigram matching.
+    positions, cjk_unigrams = _index_content_positions(content)
     low_content = content.lower()
 
     matched = 0.0
@@ -259,6 +293,10 @@ def lexical_relevance(lq: LexicalQuery, content: str) -> float:
         if term in positions:
             matched += weight
             matched_positions.append(positions[term])
+            continue
+        if len(term) == 1 and term in cjk_unigrams:
+            matched += weight
+            matched_positions.append(cjk_unigrams[term])
             continue
         # Synonym bridge: the document uses a known synonym of the term.
         group = _SYNONYM_INDEX.get(term)

@@ -334,3 +334,43 @@ async def test_duplicate_turns_preserve_session_neighbors_and_independent_expiry
     assert [hit.memory.id for hit in response.results] == [anchor.id]
     assert [neighbor.id for neighbor in response.related] == [before.id, after.id]
     assert not await memory_store.normalized_vectors([duplicate.id])
+
+
+async def test_strict_recall_default_floor_old_memory_and_reranker_error_fallback() -> None:
+    """Default strict_recall floor admits semantic hits & older high-relevance memories, and survives reranker errors."""
+    from hebb.config.settings import Settings
+
+    assert Settings().recall_min_score == 0.55
+
+    # 1) Old memory (recency decayed to ~0) with strong relevance passes pre-rerank gate.
+    old_mem = _mem("日常喝乌龙茶和白茶", partition_id="mem_preference")
+    old_mem.last_accessed_at = datetime.now(timezone.utc) - timedelta(days=5)
+    searcher_old = _searcher_with_vector_hit(old_mem, reranker=FakeReranker(0.85))
+    resp_old = await searcher_old.search(
+        MemoryQuery(
+            query="茶",
+            strict_recall=True,
+            min_score=Settings().recall_min_score,
+            final_min_score=Settings().recall_final_min_score,
+        )
+    )
+    assert [r.memory.id for r in resp_old.results] == [old_mem.id]
+
+    # 2) Reranker runtime failure degrades gracefully to calibrated pre-rerank scores (no 500).
+    class BrokenReranker:
+        top_n = 10
+
+        async def score(self, query: str, candidates: list[str]) -> list[float]:
+            raise RuntimeError("sidecar down")
+
+    fresh_mem = _mem("日常喝乌龙茶和白茶", partition_id="mem_preference")
+    searcher_err = _searcher_with_vector_hit(fresh_mem, reranker=BrokenReranker())  # type: ignore[arg-type]
+    resp_err = await searcher_err.search(
+        MemoryQuery(
+            query="茶",
+            strict_recall=True,
+            min_score=Settings().recall_min_score,
+            final_min_score=Settings().recall_final_min_score,
+        )
+    )
+    assert [r.memory.id for r in resp_err.results] == [fresh_mem.id]

@@ -1010,6 +1010,7 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                             "/search",
                             "/deep",
                             "/embed",
+                            "/rerank",
                             "/memory",
                             "/stats",
                         ],
@@ -1063,6 +1064,59 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                     self._json(mismatch_error, 409)
                     return
                 self._json(vectors)
+
+            elif path == "/rerank":
+                try:
+                    body = self._body()
+                except (ValueError, OverflowError):
+                    self._json({"error": "invalid JSON object"}, 400)
+                    return
+                query = body.get("query")
+                documents = body.get("documents")
+                if (
+                    not isinstance(query, str)
+                    or not isinstance(documents, list)
+                    or not all(isinstance(doc, str) for doc in documents)
+                ):
+                    self._json({"error": "invalid rerank request"}, 400)
+                    return
+                rerank_scores: list[float] = []
+                rerank_model = ""
+                unavailable = False
+                with _deep_search_lock:
+                    try:
+                        try:
+                            _unload_mgr.touch()
+                        except Exception:
+                            pass
+                        store = get_store()
+                        reranker = getattr(store, "_reranker", None)
+                        if (
+                            reranker is None
+                            or type(reranker).__name__ == "NoReranker"
+                            or getattr(reranker, "model_name", "none") == "none"
+                        ):
+                            unavailable = True
+                        else:
+                            rerank_model = str(reranker.model_name)
+                            if documents:
+                                if hasattr(reranker, "score_texts"):
+                                    rerank_scores = [float(s) for s in reranker.score_texts(query, documents)]
+                                else:
+                                    docs = [{"_idx": i, "title": "", "text": doc} for i, doc in enumerate(documents)]
+                                    ranked = reranker.rerank(query, docs, top_k=len(docs))
+                                    rerank_scores = [0.0] * len(documents)
+                                    for item in ranked:
+                                        rerank_scores[int(item["_idx"])] = float(item.get("rerank_score", 0.0))
+                    finally:
+                        try:
+                            _unload_mgr.touch()
+                        except Exception:
+                            pass
+                if unavailable:
+                    self._json({"error": "reranker unavailable"}, 503)
+                    return
+                self._json({"scores": rerank_scores, "model": rerank_model})
 
             elif path == "/save":
                 try:
@@ -1239,6 +1293,7 @@ def _graceful_shutdown() -> None:
             pass
         if _httpd is not None:
             _httpd.shutdown()
+            _httpd.server_close()
     except Exception:
         pass
     # 删 pidfile
@@ -1253,14 +1308,19 @@ def _graceful_shutdown() -> None:
 
 
 def _check_port_available(host: str, port: int) -> bool:
-    """快速检查端口是否被占用。返回 True 表示可用。"""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.bind((host, port))
-        sock.close()
-        return True
-    except OSError:
-        return False
+    """快速检查端口是否被占用。返回 True 表示可用。
+
+    在 POSIX 上启用 SO_REUSEADDR（与 ThreadingHTTPServer.allow_reuse_address 一致），
+    避免刚关闭服务后残留的 TIME_WAIT 连接触发误报 EADDRINUSE，同时仍能可靠检测活跃监听者。
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        if sys.platform != "win32":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+            return True
+        except OSError:
+            return False
 
 
 def _write_pidfile(port: int) -> None:

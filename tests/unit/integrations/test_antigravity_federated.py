@@ -116,7 +116,8 @@ def test_akari_direct_deep_sidecar_without_npz_cache(tmp_path: Path, monkeypatch
 
     assert len(results) == 1
     assert results[0]["memory"]["id"] == "akari:1"
-    assert results[0]["score"] == pytest.approx(1.0 / (1.0 + math.exp(-0.96)))
+    # Post-sigmoid probability from LocalReranker must not be double-sigmoided.
+    assert results[0]["score"] == pytest.approx(0.96)
     assert 0.0 <= results[0]["score"] <= 1.0
     assert results[0]["source"] == "akari_mem"
     assert not list(tmp_path.rglob("*.npz"))
@@ -264,6 +265,34 @@ def test_resolve_adapter_settings_disabled_via_env(
     with patch("hebb.integrations.antigravity.akari_mem.search_knowledge_sidecar") as mock_search:
         assert search_akari_mem("anything") == []
     mock_search.assert_not_called()
+
+
+def test_observed_recall_drops_low_score_akari_noise_before_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Near-zero KB hits (1.6e-5) must be dropped by observer floor before invoking judge_memories."""
+    monkeypatch.setenv("HEBB_HOME", str(tmp_path))
+    monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "1")
+    noise_kb = normalize_akari_record(
+        {"id": 2, "title": "无关规格", "text": "Doris 部署规范", "project": "ops", "rerank_score": 1.6e-5}
+    )
+    assert noise_kb["score"] == pytest.approx(1.6e-5)
+
+    with (
+        patch("hebb.integrations.antigravity.hooks._fast_client", return_value=MagicMock()),
+        patch(
+            "hebb.integrations.antigravity.hooks.rewrite_query",
+            return_value=RewriteDecision(need_memory=True, domain="tech_eng", query="茶", status="ok", elapsed_ms=10.0),
+        ),
+        patch("hebb.integrations.antigravity.hooks._fetch_scoped_pair", return_value=([], [])),
+        patch("hebb.retrieval.federated.search_knowledge_sidecar", return_value=[noise_kb]),
+        patch("hebb.integrations.antigravity.hooks.judge_memories") as mock_judge,
+        patch("hebb.integrations.antigravity.hooks._log_pre"),
+    ):
+        injection = _run_observed_recall("茶", "", "conv-noise")
+
+    assert injection == {}
+    mock_judge.assert_not_called()
 
 
 def test_resolve_adapter_settings_hebb_json_overrides_and_env_precedence(
