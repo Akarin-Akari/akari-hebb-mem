@@ -40,6 +40,9 @@ def _default_hf_cache_dir() -> str:
 
 def _has_torch_st() -> bool:
     """Return True if both torch and sentence_transformers are importable."""
+    from akari_mem.embeddings import ensure_hf_hub_compat
+
+    ensure_hf_hub_compat()
     try:
         import sentence_transformers  # noqa: F401
         import torch  # noqa: F401
@@ -161,6 +164,9 @@ class LocalReranker(Reranker):
                 f"Loading LocalReranker: {self._model_name} (path={resolved_path}) "
                 f"on device={device}, dtype={dtype_name}, max_length={self._max_length} ..."
             )
+            from akari_mem.embeddings import ensure_hf_hub_compat
+
+            ensure_hf_hub_compat()
             try:
                 from sentence_transformers import CrossEncoder
             except ImportError:

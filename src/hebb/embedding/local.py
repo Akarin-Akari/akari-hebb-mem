@@ -132,9 +132,10 @@ class LocalEmbedder:
 
         # Import after env var is set — huggingface_hub caches offline
         # mode at import time.
-        from sentence_transformers import SentenceTransformer
+        from hebb.utils.device import device_model_kwargs, ensure_hf_hub_compat
 
-        from hebb.utils.device import device_model_kwargs
+        ensure_hf_hub_compat()
+        from sentence_transformers import SentenceTransformer
 
         model_kwargs = device_model_kwargs()
         try:

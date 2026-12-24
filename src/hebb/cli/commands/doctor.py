@@ -75,6 +75,14 @@ def _add_model_check(table: Table, settings: Settings) -> None:
     if not settings.embedding_enabled:
         table.add_row("Embedding", "[WARN]", "Disabled by config")
         return
+    if settings.embedding_provider == "knowledge":
+        detail = f"knowledge sidecar ({settings.embedding_model} dim={settings.embedding_dim} via {settings.akari_mem_url})"
+        table.add_row("Embedding", "[OK]", detail)
+        return
+    if settings.embedding_provider == "api":
+        detail = f"api ({settings.embedding_model} dim={settings.embedding_dim})"
+        table.add_row("Embedding", "[OK]", detail)
+        return
     cached = is_model_cached(settings.embedding_model)
     detail = f"{settings.embedding_model} dim={settings.embedding_dim}"
     if not cached:

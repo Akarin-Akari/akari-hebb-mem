@@ -211,6 +211,9 @@ _needs_torch = _emb_mode in ("local", "auto") or _rnk_mode in ("local", "auto")
 
 if _needs_torch:
     try:
+        from akari_mem.embeddings import ensure_hf_hub_compat
+
+        ensure_hf_hub_compat()
         import sentence_transformers  # noqa: F401
     except ImportError:
         pass

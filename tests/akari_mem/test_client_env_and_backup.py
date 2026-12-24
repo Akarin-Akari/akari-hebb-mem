@@ -960,3 +960,20 @@ def test_user_prompt_hook_and_api_server_share_kb_home_config_and_readonly_db(
     assert isinstance(db_uri, str) and "mode=ro" in db_uri
     assert str(data_dir.resolve().as_uri()) in db_uri
     assert connect_kwargs.get("uri") is True
+
+
+def test_ensure_hf_hub_compat_restores_missing_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    import httpx
+
+    from akari_mem.embeddings import ensure_hf_hub_compat
+
+    fake_hf_pkg = types.ModuleType("huggingface_hub")
+    fake_hf_utils = types.ModuleType("huggingface_hub.utils")
+    fake_hf_pkg.utils = fake_hf_utils  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf_pkg)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.utils", fake_hf_utils)
+    assert not hasattr(fake_hf_utils, "httpx")
+    ensure_hf_hub_compat()
+    assert getattr(fake_hf_utils, "httpx", None) is httpx
