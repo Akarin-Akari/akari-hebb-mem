@@ -843,6 +843,92 @@ def test_duplicate_host_and_origin_headers_rejected(monkeypatch: pytest.MonkeyPa
         thread.join(timeout=2)
 
 
+def test_check_port_available_handles_time_wait_and_active_listener() -> None:
+    import socket
+
+    # 1) Active listening socket must report unavailable (False).
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    try:
+        assert api_server._check_port_available("127.0.0.1", port) is False
+
+        # 2) Establish a loopback TCP connection and close the server side first
+        #    so the kernel places ("127.0.0.1", port) into TIME_WAIT.
+        client = socket.create_connection(("127.0.0.1", port), timeout=2)
+        accepted, _ = listener.accept()
+        accepted.sendall(b"bye")
+        accepted.close()
+        client.recv(16)
+        client.close()
+    finally:
+        listener.close()
+
+    # With SO_REUSEADDR on POSIX, TIME_WAIT must NOT falsely block restart.
+    assert api_server._check_port_available("127.0.0.1", port) is True
+
+
+def test_rerank_endpoint_scores_and_unavailable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from akari_mem.rerank import NoReranker, Reranker
+
+    class StubReranker(Reranker):
+        @property
+        def model_name(self) -> str:
+            return "BAAI/bge-reranker-v2-m3"
+
+        def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
+            for doc in documents:
+                doc["rerank_score"] = 0.91 if "tea" in doc["text"].lower() else 0.0002
+            return sorted(documents, key=lambda d: d["rerank_score"], reverse=True)[:top_k]
+
+    server, thread, store, _emb, port = _start_test_server(monkeypatch, tmp_path)
+    try:
+        # Without reranker (None / NoReranker) -> 503.
+        store._reranker = NoReranker()
+        status_unavail, _, body_unavail = _http_request(
+            port, "POST", "/rerank", body={"query": "tea", "documents": ["oolong tea"]}
+        )
+        assert status_unavail == 503
+        assert "error" in body_unavail
+
+        # With active reranker -> preserves input order and returns [0, 1] scores + model name.
+        store._reranker = StubReranker()
+        status, _, body = _http_request(
+            port,
+            "POST",
+            "/rerank",
+            body={"query": "tea", "documents": ["unrelated server log", "favorite oolong tea"]},
+        )
+        assert status == 200
+        assert body["model"] == "BAAI/bge-reranker-v2-m3"
+        assert body["scores"] == pytest.approx([0.0002, 0.91])
+
+        # Empty documents list returns empty scores cleanly.
+        status_empty, _, body_empty = _http_request(port, "POST", "/rerank", body={"query": "tea", "documents": []})
+        assert status_empty == 200
+        assert body_empty["scores"] == []
+
+        # Invalid payload returns 400.
+        status_bad, _, _ = _http_request(port, "POST", "/rerank", body={"query": 123, "documents": "bad"})
+        assert status_bad == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_build_rerank_passage_preserves_deep_query_anchor() -> None:
+    from akari_mem.rerank import _build_rerank_passage
+
+    long_body = ("常规架构说明段落。\n" * 200) + "\n锚点：QUANTUM_ANCHOR_7788 位于超长文档深处。\n" + ("尾注。\n" * 30)
+    passage = _build_rerank_passage("QUANTUM_ANCHOR_7788 渐进式披露", "渐进式披露白皮书", long_body, max_chars=900)
+    assert len(passage) <= 950
+    assert "渐进式披露白皮书" in passage
+    assert "QUANTUM_ANCHOR_7788" in passage
+
+
 def test_rebuild_vectors_reindexes_all_and_serializes_with_flush_index(tmp_path: Path) -> None:
     emb = FakeEmbeddingProvider("test/rebuild-model-v2")
     store = MemoryStore(data_dir=str(tmp_path), embedding_provider=emb)

@@ -188,20 +188,21 @@ def _call_observer_llm(
     base_url, model, api_key = endpoint
     started = time.monotonic()
     try:
-        resp = httpx.post(
-            f"{base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "max_tokens": max_tokens,
-                "temperature": 0.0,
-            },
-            timeout=timeout,
-        )
+        with httpx.Client(trust_env=False) as client:
+            resp = client.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "max_tokens": max_tokens,
+                    "temperature": 0.0,
+                },
+                timeout=timeout,
+            )
         resp.raise_for_status()
         data = resp.json()
         content = str(data["choices"][0]["message"]["content"] or "")
@@ -217,7 +218,7 @@ def _call_observer_llm(
     return parsed, "ok", elapsed_ms
 
 
-def rewrite_query(context: str, prompt: str, *, timeout: float = 4.0) -> RewriteDecision:
+def rewrite_query(context: str, prompt: str, *, timeout: float = 20.0) -> RewriteDecision:
     """Resolve coreferences, classify dialog domain, and rewrite into a sharp memory query."""
     parts: list[str] = []
     if context.strip():
@@ -249,7 +250,7 @@ def judge_memories(
     candidates: list[dict[str, Any]],
     *,
     max_keep: int = 2,
-    timeout: float = 4.0,
+    timeout: float = 20.0,
 ) -> JudgeDecision:
     """Filter candidates via domain alignment + utility self-check; returns 0-based kept indices."""
     subset = candidates[:_MAX_CANDIDATES]

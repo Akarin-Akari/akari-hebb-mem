@@ -18,12 +18,70 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import threading
 from abc import ABC, abstractmethod
 from typing import Any
 
 logger = logging.getLogger("akari-mem.rerank")
+
+_RERANK_QUERY_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-]{2,}|[一-鿿]{2,6}")
+_RERANK_WINDOW_CHARS = 1200
+
+
+def _build_rerank_passage(query: str, title: str, text: str, max_chars: int = _RERANK_WINDOW_CHARS) -> str:
+    """Build a cross-encoder passage preserving title/head plus any deep query-matched window.
+
+    Cross-encoders with ``max_length=512`` silently drop content beyond the first
+    ~600–1200 characters. For long KB documents, anchoring a window around deep
+    query matches (e.g. an identifier past char 2500) lets the reranker score the
+    actually relevant section without mutating the stored document text.
+    """
+    full = f"{title}\n{text}" if title else text
+    if len(full) <= max_chars:
+        return full
+
+    head_budget = min(300, max_chars // 3)
+    tail_budget = max_chars - head_budget - 8
+    raw_tokens = [t for t in _RERANK_QUERY_TOKEN_RE.findall(query) if len(t) >= 2]
+    best_pos = -1
+    if raw_tokens and tail_budget > 100:
+        head_lower = full[:head_budget].lower()
+        tail_region = full[head_budget:].lower()
+        novel = sorted((t for t in raw_tokens if t.lower() not in head_lower), key=len, reverse=True)
+        for tok in [*novel, *[t for t in raw_tokens if t.lower() in head_lower]]:
+            pos = tail_region.find(tok.lower())
+            if pos != -1:
+                best_pos = head_budget + pos
+                break
+
+    if best_pos == -1 or best_pos <= head_budget + 80:
+        return full[:max_chars]
+
+    head = full[:head_budget].rstrip()
+    win_start = max(head_budget, best_pos - tail_budget // 3)
+    win_end = min(len(full), win_start + tail_budget)
+    snippet = full[win_start:win_end].strip()
+    return f"{head}\n...\n{snippet}"
+
+
+def _clamp_prob(score: float) -> float:
+    """Clamp a finite probability score into ``[0.0, 1.0]``."""
+    if not math.isfinite(score):
+        return 0.0
+    return max(0.0, min(1.0, float(score)))
+
+
+def _sigmoid_prob(logit: float) -> float:
+    """Convert an unbounded cross-encoder logit into a ``[0.0, 1.0]`` probability."""
+    if not math.isfinite(logit):
+        return 0.0
+    if logit >= 0.0:
+        return 1.0 / (1.0 + math.exp(-logit))
+    exp_x = math.exp(logit)
+    return exp_x / (1.0 + exp_x)
 
 
 def _default_hf_cache_dir() -> str:
@@ -84,6 +142,18 @@ class Reranker(ABC):
     def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
         """Re-score and re-order documents by relevance to query."""
         ...
+
+    def score_texts(self, query: str, texts: list[str]) -> list[float]:
+        """Score raw passages against ``query`` on a ``[0.0, 1.0]`` probability scale, preserving order."""
+        if not texts:
+            return []
+        docs: list[dict[str, Any]] = [{"_idx": i, "title": "", "text": text} for i, text in enumerate(texts)]
+        ranked = self.rerank(query, docs, top_k=len(docs))
+        scores = [0.0] * len(texts)
+        for item in ranked:
+            idx = int(item["_idx"])
+            scores[idx] = _clamp_prob(float(item.get("rerank_score", 0.0)))
+        return scores
 
     @property
     @abstractmethod
@@ -205,7 +275,7 @@ class LocalReranker(Reranker):
         if not documents:
             return []
 
-        pairs = [(query, f"{doc['title']}\n{doc['text']}") for doc in documents]
+        pairs = [(query, _build_rerank_passage(query, str(doc.get("title", "")), str(doc.get("text", "")))) for doc in documents]
 
         with self._lock:
             scores = self._model.predict(
@@ -215,10 +285,25 @@ class LocalReranker(Reranker):
             )
 
         for i, doc in enumerate(documents):
-            doc["rerank_score"] = float(scores[i])
+            # CrossEncoder.predict() already applies Sigmoid() for num_labels=1.
+            doc["rerank_score"] = _clamp_prob(float(scores[i]))
 
         reranked = sorted(documents, key=lambda d: d["rerank_score"], reverse=True)
         return reranked[:top_k]
+
+    def score_texts(self, query: str, texts: list[str]) -> list[float]:
+        """Score raw passages directly without synthetic title newlines."""
+        self._load()
+        if not texts:
+            return []
+        pairs = [(query, _build_rerank_passage(query, "", text)) for text in texts]
+        with self._lock:
+            scores = self._model.predict(
+                pairs,
+                batch_size=self._batch_size,
+                show_progress_bar=False,
+            )
+        return [_clamp_prob(float(score)) for score in scores]
 
     @property
     def model_name(self) -> str:
@@ -341,7 +426,7 @@ class FastEmbedReranker(Reranker):
         scores = list(self._model.rerank(query, passages))
 
         for i, doc in enumerate(documents):
-            doc["rerank_score"] = float(scores[i])
+            doc["rerank_score"] = _sigmoid_prob(float(scores[i]))
 
         reranked = sorted(documents, key=lambda d: d["rerank_score"], reverse=True)
         return reranked[:top_k]
@@ -570,7 +655,7 @@ class OnnxReranker(Reranker):
         if not documents:
             return []
 
-        passages = [f"{doc['title']}\n{doc['text']}" for doc in documents]
+        passages = [_build_rerank_passage(query, str(doc.get("title", "")), str(doc.get("text", ""))) for doc in documents]
         pairs = [(query, p) for p in passages]
 
         encs = self._tokenizer.encode_batch(pairs)
@@ -595,10 +680,37 @@ class OnnxReranker(Reranker):
             scores = logits.ravel()
 
         for i, doc in enumerate(documents):
-            doc["rerank_score"] = float(scores[i])
+            doc["rerank_score"] = _sigmoid_prob(float(scores[i]))
 
         reranked = sorted(documents, key=lambda d: d["rerank_score"], reverse=True)
         return reranked[:top_k]
+
+    def score_texts(self, query: str, texts: list[str]) -> list[float]:
+        """Score raw passages on a ``[0.0, 1.0]`` sigmoid probability scale."""
+        import numpy as np
+
+        self._load()
+        if not texts:
+            return []
+
+        pairs = [(query, _build_rerank_passage(query, "", text)) for text in texts]
+        encs = self._tokenizer.encode_batch(pairs)
+        input_ids = np.array([e.ids for e in encs], dtype=np.int64)
+        attention_mask = np.array([e.attention_mask for e in encs], dtype=np.int64)
+        feed = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+        }
+        if self._needs_token_type_ids:
+            feed["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
+
+        outputs = self._session.run([self._output_name], feed)
+        logits = outputs[0]
+        if logits.ndim == 2:
+            raw_scores = logits[:, 0] if logits.shape[1] == 1 else logits[:, -1]
+        else:
+            raw_scores = logits.ravel()
+        return [_sigmoid_prob(float(score)) for score in raw_scores]
 
     @property
     def model_name(self) -> str:
@@ -627,6 +739,9 @@ class NoReranker(Reranker):
 
     def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
         return documents[:top_k]
+
+    def score_texts(self, query: str, texts: list[str]) -> list[float]:
+        raise RuntimeError("reranker disabled")
 
     @property
     def model_name(self) -> str:

@@ -17,6 +17,7 @@ import httpx
 from hebb.config.settings import Settings
 from hebb.config.workspace import resolve_workspace
 from hebb.ingest.noise import is_greeting_only, strip_noise
+from hebb.integrations._excerpt import extract_progressive_excerpt, format_truncation_hint
 from hebb.integrations.claude_code._client import (
     _FAST_PROBE_ONLY_MAX_TIMEOUT,
     get_client,
@@ -355,6 +356,13 @@ def _recall_and_print(
         )
 
         raw, hebb_down, hebb_timed_out, hebb_error = tracker.finalize(hebb_hits)
+        kb_floor = float(settings.recall_final_min_score)
+        if kb_floor > 0.0 and kb_hits:
+            kb_hits = [
+                item
+                for item in kb_hits
+                if isinstance(item, dict) and _top_score([item]) >= kb_floor
+            ]
         hebb_suppressed: str | None = None
 
         if _skip_current_session_dominant(raw, hebb_hits, current_session_id):
@@ -399,7 +407,7 @@ def _recall_and_print(
         if hebb_suppressed:
             telemetry["hebb_suppressed"] = hebb_suppressed
 
-        emitted = _emit(results) if results else 0
+        emitted = _emit(results, query=query) if results else 0
         if emitted == 0:
             write_audit_event(
                 event_name,
@@ -502,15 +510,17 @@ def _is_current_session(result: dict[str, Any], current_session_id: str) -> bool
     return bool(meta.get("session_id") == current_session_id)
 
 
-def _emit(results: list[dict[str, Any]]) -> int:
-    """Render filtered results as a ``<cross-session-memory>`` block.
+def _emit(results: list[dict[str, Any]], *, query: str = "") -> int:
+    """Render filtered results as a ``<cross-session-memory>`` block with progressive disclosure.
 
     Each result is shaped defensively: a malformed entry (non-dict item, no
     ``memory`` dict, or no ``content``) is skipped rather than allowed to raise
-    out of the hook.
+    out of the hook. Long entries (> ``_MAX_INJECT_CHARS``) render a head preview
+    plus query-matched window and a ``get_memory`` hint rather than blind slicing.
 
     Args:
         results: Filtered search-result dicts to render.
+        query: Optional search query used to anchor progressive disclosure excerpts.
 
     Returns:
         Number of valid memory lines written to stdout.
@@ -525,17 +535,19 @@ def _emit(results: list[dict[str, Any]]) -> int:
         content = str(mem.get("content") or "")
         if not content:
             continue
-        if len(content) > _MAX_INJECT_CHARS:
-            content = content[:_MAX_INJECT_CHARS] + "..."
+        total_chars = len(content)
+        excerpt, truncated = extract_progressive_excerpt(content, query=query, max_chars=_MAX_INJECT_CHARS)
         try:
             score = float(r.get("score", 0) or 0)
         except (TypeError, ValueError):
             score = 0.0
         partition = mem.get("partition_id", "")
+        mem_id = str(mem.get("id") or "").strip()
         raw_tags = mem.get("tags")
         tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
         tag_str = f" tags=[{', '.join(tags)}]" if tags else ""
-        lines.append(f"[{partition}] (score={score:.2f}{tag_str}) {content}")
+        suffix = format_truncation_hint(total_chars, mem_id) if truncated else ""
+        lines.append(f"[{partition}] (score={score:.2f}{tag_str}) {excerpt}{suffix}")
 
     if not lines:
         return 0

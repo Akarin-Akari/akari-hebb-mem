@@ -37,9 +37,10 @@ async def _mock_create_embedder(settings):  # noqa: ANN001 — Settings is inter
 @pytest.fixture
 def client(tmp_path: Path):
     config_path = tmp_path / "hebb.json"
-    config_path.write_text(json.dumps({"port": 8321}))
+    config_path.write_text(json.dumps({"port": 8321, "rerank_enabled": False}))
     with (
         patch("hebb.config.loader.find_config_file", return_value=config_path),
+        patch("hebb.server.app.create_embedder", side_effect=_mock_create_embedder),
         patch("hebb.embedding.factory.create_embedder", side_effect=_mock_create_embedder),
     ):
         from hebb.server.app import create_app

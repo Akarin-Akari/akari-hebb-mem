@@ -1238,7 +1238,10 @@ def test_capture_and_inject_limits_aligned_across_pipelines(capsys: pytest.Captu
     assert recall._MAX_INJECT_CHARS == 2500
 
     long_content = "a" * 3000
-    recall._emit([{"score": 0.9, "memory": {"partition_id": "mem_semantic", "content": long_content, "tags": []}}])
+    recall._emit(
+        [{"score": 0.9, "memory": {"id": "mem-long", "partition_id": "mem_semantic", "content": long_content, "tags": []}}]
+    )
     out = capsys.readouterr().out
-    assert ("a" * 2500 + "...") in out
+    assert ("a" * 2500) in out
     assert ("a" * 2501) not in out
+    assert "[truncated: 3000 chars total; id=mem-long — call get_memory if full text needed]" in out

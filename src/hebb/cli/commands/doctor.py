@@ -16,6 +16,8 @@ from hebb.cli.commands.kb import probe_kb_status
 from hebb.config.loader import find_config_file, load_settings
 from hebb.config.settings import Settings
 from hebb.embedding.local import is_model_cached
+from hebb.retrieval.rerank.factory import resolve_rerank_provider
+from hebb.retrieval.rerank.local import _is_cross_encoder_cached
 
 console = Console()
 
@@ -33,7 +35,8 @@ def doctor_cmd() -> None:
     _add_static_check(table)
     if settings is not None:
         _add_model_check(table, settings)
-        _add_service_check(table, settings)
+        live_status = _add_service_check(table, settings)
+        _add_rerank_check(table, settings, live_status)
     _add_kb_sidecar_check(table)
     _add_cli_check(table, "claude", ["claude", "mcp", "list"])
     _add_cli_check(table, "codex", ["codex", "mcp", "list"])
@@ -90,16 +93,65 @@ def _add_model_check(table: Table, settings: Settings) -> None:
     table.add_row("Embedding", _status(cached), detail)
 
 
-def _add_service_check(table: Table, settings: Settings) -> None:
+def _add_service_check(table: Table, settings: Settings) -> dict[str, object] | None:
     host = "127.0.0.1" if settings.host in ("0.0.0.0", "") else settings.host
     url = f"http://{host}:{settings.port}"
     try:
-        httpx.get(f"{url}/health", timeout=2)
+        health_resp = httpx.get(f"{url}/health", timeout=2)
+        if getattr(health_resp, "status_code", 200) >= 400:
+            raise RuntimeError(f"HTTP {health_resp.status_code}")
         table.add_row("Service", "[OK]", url)
         _add_service_manager_check(table, installed_expected=True)
+        try:
+            resp = httpx.get(f"{url}/status", timeout=2)
+            if getattr(resp, "status_code", 200) >= 400:
+                return None
+            payload = resp.json()
+            return payload if isinstance(payload, dict) else None
+        except Exception:
+            return None
     except Exception:
         table.add_row("Service", "[WARN]", f"Not running at {url}. Run: hebb service install")
         _add_service_manager_check(table, installed_expected=False)
+        return None
+
+
+def _add_rerank_check(
+    table: Table,
+    settings: Settings,
+    live_status: dict[str, object] | None = None,
+) -> None:
+    """Report Hebb reranker health (live runtime status when running, else config/cache)."""
+    if not settings.rerank_enabled:
+        table.add_row("Reranker", "[WARN]", "Disabled by config")
+        return
+
+    rerank_info = live_status.get("rerank") if isinstance(live_status, dict) else None
+    if isinstance(rerank_info, dict):
+        provider = str(rerank_info.get("provider") or resolve_rerank_provider(settings))
+        model = str(rerank_info.get("model") or settings.rerank_model)
+        available = bool(rerank_info.get("available"))
+        if available:
+            detail = f"{provider} ({model})"
+            if provider == "knowledge":
+                detail += f" via {settings.akari_mem_url}"
+            table.add_row("Reranker", "[OK]", detail)
+        else:
+            table.add_row("Reranker", "[WARN]", f"Degraded/unavailable at runtime ({provider}: {model})")
+        return
+
+    provider = resolve_rerank_provider(settings)
+    if provider == "knowledge":
+        table.add_row("Reranker", "[OK]", f"knowledge sidecar via {settings.akari_mem_url}")
+        return
+    if provider != "local":
+        table.add_row("Reranker", "[WARN]", f"Unsupported rerank_provider={provider!r}")
+        return
+    cached = _is_cross_encoder_cached(settings.rerank_model)
+    detail = f"local ({settings.rerank_model})"
+    if not cached:
+        detail += " — not cached locally"
+    table.add_row("Reranker", _status(cached), detail)
 
 
 def _add_service_manager_check(table: Table, *, installed_expected: bool) -> None:

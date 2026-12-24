@@ -238,11 +238,11 @@ def test_search_knowledge_sidecar_http_happy_path_and_query_params(tmp_path: Pat
         params={"q": "direct search", "limit": 5, "exclude_projects": "secret-a,secret-b"},
         timeout=2.0,
     )
-    expected_score = 1.0 / (1.0 + math.exp(-0.91))
+    # LocalReranker / APIReranker emit post-sigmoid [0, 1] probabilities — must NOT be double-sigmoided.
     assert hits == [
         {
-            "score": pytest.approx(expected_score),
-            "relevance_score": pytest.approx(expected_score),
+            "score": pytest.approx(0.91),
+            "relevance_score": pytest.approx(0.91),
             "source": "akari_mem",
             "memory": {
                 "id": "akari:42",
@@ -565,9 +565,19 @@ def test_normalize_akari_record_score_normalization_and_edge_cases() -> None:
     assert extreme_pos["score"] == 1.0
     assert extreme_neg["score"] == 0.0
 
-    # Strict monotonicity across 0 and 1 boundaries (no piecewise rank inversion).
+    # Post-sigmoid [0, 1] probabilities from LocalReranker are preserved verbatim (no double-sigmoid).
+    prob_hi = normalize_akari_record({"id": 20, "title": "T", "text": "B", "rerank_score": 0.8994})
+    prob_lo = normalize_akari_record({"id": 21, "title": "T", "text": "B", "rerank_score": 1.6e-5})
+    assert prob_hi["score"] == pytest.approx(0.8994)
+    assert prob_lo["score"] == pytest.approx(1.6e-5)
+    assert prob_lo["score"] < 0.01  # Never inflated to ~0.5000 by a second sigmoid!
+
+    # Strict monotonicity across 0 and 1 boundaries for legacy raw-logit batches (is_logit=True).
     logits = [-5.0, -0.3, 0.0, 0.5, 0.9, 1.0, 1.2, 6.0]
-    mapped = [normalize_akari_record({"id": i, "text": "x", "rerank_score": x})["score"] for i, x in enumerate(logits)]
+    mapped = [
+        normalize_akari_record({"id": i, "text": "x", "rerank_score": x}, is_logit=True)["score"]
+        for i, x in enumerate(logits)
+    ]
     assert all(0.0 <= s <= 1.0 for s in mapped)
     assert mapped == sorted(mapped)
     assert len(set(mapped)) == len(mapped)

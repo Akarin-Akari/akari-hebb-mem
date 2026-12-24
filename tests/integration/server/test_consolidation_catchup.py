@@ -34,7 +34,7 @@ async def _mock_create_embedder(settings):
 
 
 def _write_config(tmp_path: Path, *, with_llm: bool) -> Path:
-    config = {"port": 8321}
+    config: dict[str, object] = {"port": 8321, "rerank_enabled": False}
     if with_llm:
         # A configured LLM is required for consolidation (and the catch-up).
         config["llm_model"] = "openai/gpt-4o-mini"

@@ -98,11 +98,10 @@ class LocalEmbedder:
         # Prefer local model from workspace models/ directory, then install-relative
         local_path = _workspace_models_dir(model_name)
 
-        # Check cache in offline mode to avoid network hangs.
-        # Must set env var BEFORE importing sentence_transformers/huggingface_hub
-        # because the library reads HF_HUB_OFFLINE at import time.
+        # Check local cache BEFORE mutating HF_HUB_OFFLINE so importing
+        # huggingface_hub inside is_model_cached() never latches
+        # huggingface_hub.constants.HF_HUB_OFFLINE = True when a download is needed.
         old_offline = os.environ.get("HF_HUB_OFFLINE")
-        os.environ["HF_HUB_OFFLINE"] = "1"
         cached = is_model_cached(model_name)
 
         # Only load from the local dir when it actually has weights — an
@@ -123,12 +122,25 @@ class LocalEmbedder:
             load_target = model_name
             use_offline = False
 
-        # Restore original offline setting if we need to download
-        if not use_offline:
+        import sys
+
+        hf_consts = sys.modules.get("huggingface_hub.constants")
+        prev_hub_const = (
+            bool(getattr(hf_consts, "HF_HUB_OFFLINE"))
+            if hf_consts is not None and hasattr(hf_consts, "HF_HUB_OFFLINE")
+            else None
+        )
+        if use_offline:
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            if hf_consts is not None and hasattr(hf_consts, "HF_HUB_OFFLINE"):
+                setattr(hf_consts, "HF_HUB_OFFLINE", True)
+        else:
             if old_offline is None:
                 os.environ.pop("HF_HUB_OFFLINE", None)
             else:
                 os.environ["HF_HUB_OFFLINE"] = old_offline
+            if hf_consts is not None and hasattr(hf_consts, "HF_HUB_OFFLINE"):
+                setattr(hf_consts, "HF_HUB_OFFLINE", False)
 
         # Import after env var is set — huggingface_hub caches offline
         # mode at import time.
@@ -141,13 +153,12 @@ class LocalEmbedder:
         try:
             self._model = SentenceTransformer(load_target, model_kwargs=model_kwargs) if model_kwargs else SentenceTransformer(load_target)
         finally:
-            # Restore env for non-offline case is already done above;
-            # for offline case, restore now.
-            if use_offline:
-                if old_offline is None:
-                    os.environ.pop("HF_HUB_OFFLINE", None)
-                else:
-                    os.environ["HF_HUB_OFFLINE"] = old_offline
+            if old_offline is None:
+                os.environ.pop("HF_HUB_OFFLINE", None)
+            else:
+                os.environ["HF_HUB_OFFLINE"] = old_offline
+            if prev_hub_const is not None and hf_consts is not None and hasattr(hf_consts, "HF_HUB_OFFLINE"):
+                setattr(hf_consts, "HF_HUB_OFFLINE", prev_hub_const)
 
         self._dimension = self._model.get_sentence_embedding_dimension()
         logger.info("Embedding model ready: %s (dim=%d)", model_name, self._dimension)
