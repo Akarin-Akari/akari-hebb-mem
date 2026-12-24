@@ -1,7 +1,11 @@
 """hebb service — install and control the Hebb Mind background service.
 
-The OS service manager (launchd / systemd / Task Scheduler) is the only
-supported way to run Hebb Mind. This command group manages that service.
+The OS service manager (launchd / systemd / Task Scheduler) is the primary
+lifecycle backend for Hebb Mind. When an isolated ``AHM_HOME`` or ``HEBB_HOME``
+workspace is configured and no OS service is registered for that custom home,
+``service start`` / ``stop`` / ``restart`` transparently manage a
+workspace-local detached server via ``<hebb_home>/hebb.pid`` and
+``<hebb_home>/logs/server.log``.
 
 Defaults are no-admin (``--scope user``):
   * macOS:   LaunchAgent in ``~/Library/LaunchAgents``
@@ -14,7 +18,13 @@ admin/sudo elevation and Hebb Mind will prompt for it.
 
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
+import sys
+import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import click
@@ -22,6 +32,7 @@ import httpx
 from rich.console import Console
 
 from hebb.cli._url import resolve_server_url
+from hebb.cli.commands.kb import start_kb_sidecar, stop_kb_sidecar
 from hebb.utils.service_manager import (
     HomeConflictError,
     ServiceError,
@@ -37,8 +48,6 @@ console = Console()
 
 def _wait_until_healthy(url: str, attempts: int = 30, interval: float = 0.5) -> bool:
     """Poll ``/health`` until the server responds or attempts run out."""
-    import time
-
     for _ in range(attempts):
         try:
             httpx.get(f"{url}/health", timeout=2)
@@ -64,6 +73,15 @@ def _scope_option(default: str = "user") -> Callable[[Callable[..., Any]], Calla
     )
 
 
+def _with_kb_option() -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    return click.option(
+        "--with-kb",
+        is_flag=True,
+        default=False,
+        help="Also start/stop/restart the Akari-Mem knowledge sidecar daemon.",
+    )
+
+
 def _print_post_install(manager: ServiceManager, url: str) -> None:
     console.print(f"  Web Console:  [cyan]{url}/[/]")
     console.print("  →             [cmd]hebb console[/] (open in browser)")
@@ -78,6 +96,217 @@ def _print_service_error(err: ServiceError) -> None:
     raise SystemExit(1)
 
 
+def _should_manage_kb(with_kb: bool) -> bool:
+    """Return True when --with-kb is passed or settings.manage_kb_with_service is enabled."""
+    if with_kb:
+        return True
+    try:
+        from hebb.config.loader import load_settings
+
+        return bool(load_settings().manage_kb_with_service)
+    except Exception:
+        return False
+
+
+def _start_kb_sidecar() -> None:
+    """Start the Akari-Mem KB sidecar and report status."""
+    info = start_kb_sidecar()
+    console.print(f"[green]Akari-Mem sidecar is running[/] at {info['url']}")
+
+
+def _stop_kb_sidecar() -> None:
+    """Stop the Akari-Mem KB sidecar and report status."""
+    was_running, url = stop_kb_sidecar()
+    if was_running:
+        console.print(f"[green]Akari-Mem sidecar stopped[/] ({url}).")
+    else:
+        console.print(f"[yellow]Akari-Mem sidecar is not running[/] ({url}).")
+
+
+# ---------------------------------------------------------------------------
+# Workspace-local detached server helpers (for isolated AHM_HOME / HEBB_HOME)
+# ---------------------------------------------------------------------------
+
+
+def _has_custom_home_env() -> bool:
+    """Return True when HEBB_HOME or AHM_HOME is explicitly configured in the environment."""
+    return bool(os.environ.get("HEBB_HOME", "").strip() or os.environ.get("AHM_HOME", "").strip())
+
+
+def _os_service_matches_home(manager: ServiceManager, target_home: Path) -> bool:
+    """Return True if the OS service is installed and bound to *target_home*."""
+    state = manager.status()
+    if not state.installed:
+        return False
+    reg_fn = getattr(manager, "_registered_home", None)
+    if callable(reg_fn):
+        registered = reg_fn()
+        if registered:
+            return Path(str(registered)).expanduser().resolve() == target_home.resolve()
+    return True
+
+
+def _use_workspace_local(manager: ServiceManager) -> Path | None:
+    """Return the isolated workspace path when local detached management applies, else None."""
+    if not _has_custom_home_env():
+        return None
+    target_home = resolve_service_home()
+    if _os_service_matches_home(manager, target_home):
+        return None
+    return target_home
+
+
+def _pid_alive(pid: int) -> bool:
+    """Check whether *pid* currently exists."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_hebb_serve_process(pid: int) -> bool:
+    """Verify *pid* belongs to a Hebb server process before signalling it."""
+    if not _pid_alive(pid):
+        return False
+    if os.name != "posix":
+        return True
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=3,
+        )
+    except Exception:
+        return False
+    if res.returncode != 0:
+        return False
+    cmdline = res.stdout.strip().lower()
+    return "hebb" in cmdline and ("_serve" in cmdline or "uvicorn" in cmdline)
+
+
+def _load_workspace_settings(hebb_home: Path) -> tuple[str, int, str]:
+    """Load bind host, port, and probe URL for a workspace-local server."""
+    from hebb.config.loader import load_settings
+
+    cfg_path = hebb_home / "hebb.json"
+    settings = load_settings(cfg_path) if cfg_path.is_file() else load_settings()
+    bind_host = settings.host
+    port = settings.port
+    env_url = os.environ.get("HEBB_URL", "").strip()
+    if env_url:
+        probe_url = env_url.rstrip("/")
+    else:
+        probe_host = "127.0.0.1" if bind_host in ("0.0.0.0", "") else bind_host
+        probe_url = f"http://{probe_host}:{port}"
+    return bind_host, port, probe_url
+
+
+def _start_local_server(hebb_home: Path) -> str:
+    """Spawn a detached workspace-local Hebb server using ``<hebb_home>/hebb.pid``."""
+    hebb_home.mkdir(parents=True, exist_ok=True)
+    logs_dir = hebb_home / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    pid_path = hebb_home / "hebb.pid"
+    log_path = logs_dir / "server.log"
+
+    bind_host, port, probe_url = _load_workspace_settings(hebb_home)
+
+    # Check if already running under this workspace's PID file.
+    if pid_path.is_file():
+        try:
+            existing_pid = int(pid_path.read_text(encoding="utf-8").strip())
+        except (ValueError, OSError):
+            existing_pid = 0
+        if existing_pid > 0 and _is_hebb_serve_process(existing_pid) and _wait_until_healthy(
+            probe_url, attempts=1, interval=0.1
+        ):
+            return probe_url
+        pid_path.unlink(missing_ok=True)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "hebb.cli.main",
+        "_serve",
+        "--host",
+        bind_host,
+        "--port",
+        str(port),
+    ]
+    env = dict(os.environ)
+    env["HEBB_HOME"] = str(hebb_home)
+
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "cwd": str(hebb_home),
+        "env": env,
+        "close_fds": True,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    else:
+        popen_kwargs["creationflags"] = 0x00000008 | 0x00000200
+
+    with log_path.open("ab") as log_fh:
+        popen_kwargs["stdout"] = log_fh
+        popen_kwargs["stderr"] = subprocess.STDOUT
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+
+    pid_path.write_text(f"{proc.pid}\n", encoding="utf-8")
+    if proc.poll() is not None:
+        pid_path.unlink(missing_ok=True)
+        raise ServiceError(f"Workspace server exited early (code={proc.returncode}). Check {log_path}")
+    return probe_url
+
+
+def _stop_local_server(hebb_home: Path, *, timeout: float = 5.0) -> bool:
+    """Stop a workspace-local server cleanly via SIGTERM -> wait -> SIGKILL."""
+    pid_path = hebb_home / "hebb.pid"
+    if not pid_path.is_file():
+        return False
+
+    try:
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+    except (ValueError, OSError):
+        pid_path.unlink(missing_ok=True)
+        return False
+
+    stopped = False
+    if _is_hebb_serve_process(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped = True
+        except ProcessLookupError:
+            stopped = True
+        except OSError as exc:
+            raise ServiceError(f"Failed to stop workspace server (pid={pid}): {exc}") from exc
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.1)
+
+        if _pid_alive(pid) and hasattr(signal, "SIGKILL"):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            kill_deadline = time.monotonic() + 1.0
+            while time.monotonic() < kill_deadline and _pid_alive(pid):
+                time.sleep(0.05)
+
+    pid_path.unlink(missing_ok=True)
+    return stopped
+
+
 @click.group("service")
 def service_cmd() -> None:
     """Install and control the Hebb Mind background service."""
@@ -85,8 +314,6 @@ def service_cmd() -> None:
 
 def _warn_if_venv() -> None:
     """Warn if hebb is installed inside a virtualenv and ask to proceed."""
-    import sys
-
     if sys.prefix == sys.base_prefix:
         return
     console.print(
@@ -107,8 +334,8 @@ def _warn_if_venv() -> None:
     "--home",
     type=click.Path(file_okay=False, dir_okay=True, path_type=str),
     default=None,
-    help="Absolute workspace/home the service binds to. Defaults to $HEBB_HOME or ~/.hebb. "
-    "Pinned into the unit so the daemon's DB is independent of the install directory.",
+    help="Absolute workspace/home the service binds to. Defaults to $HEBB_HOME, $AHM_HOME/memory, "
+    "or ~/.akari-hebb-mem/memory. Pinned into the unit so the daemon's DB is independent of the install directory.",
 )
 @click.option(
     "--force",
@@ -175,53 +402,93 @@ def service_uninstall(scope: str) -> None:
 
 @service_cmd.command("start")
 @_scope_option()
-def service_start(scope: str) -> None:
-    """Start the installed service."""
+@_with_kb_option()
+def service_start(scope: str, with_kb: bool) -> None:
+    """Start the installed service (or workspace-local server for isolated AHM_HOME/HEBB_HOME)."""
     manager = _resolve_manager(scope)
-    try:
-        manager.start()
-    except ServiceNotInstalledError as exc:
-        console.print(f"[yellow]{exc}[/]")
-        raise SystemExit(1)
-    except ServiceError as exc:
-        _print_service_error(exc)
+    local_home = _use_workspace_local(manager)
+    if local_home is not None:
+        try:
+            url = _start_local_server(local_home)
+        except ServiceError as exc:
+            _print_service_error(exc)
+    else:
+        try:
+            manager.start()
+        except ServiceNotInstalledError as exc:
+            console.print(f"[yellow]{exc}[/]")
+            raise SystemExit(1)
+        except ServiceError as exc:
+            _print_service_error(exc)
+        url = resolve_server_url()
 
-    url = resolve_server_url()
     if _wait_until_healthy(url):
         console.print(f"[green]Hebb Mind is running[/] at {url}")
     else:
         console.print("[yellow]Service started but health check did not respond yet.[/]")
 
+    if _should_manage_kb(with_kb):
+        _start_kb_sidecar()
+
 
 @service_cmd.command("stop")
 @_scope_option()
-def service_stop(scope: str) -> None:
+@_with_kb_option()
+def service_stop(scope: str, with_kb: bool) -> None:
     """Stop the running service (leaves it installed)."""
     manager = _resolve_manager(scope)
-    try:
-        manager.stop()
-    except ServiceError as exc:
-        _print_service_error(exc)
-    console.print(f"[green]{manager.display_name} service stopped.[/]")
+    local_home = _use_workspace_local(manager)
+    if local_home is not None:
+        try:
+            stopped = _stop_local_server(local_home)
+        except ServiceError as exc:
+            _print_service_error(exc)
+        if stopped:
+            console.print(f"[green]Workspace Hebb Mind server stopped[/] ({local_home}).")
+        else:
+            console.print(f"[yellow]Workspace Hebb Mind server is not running[/] ({local_home}).")
+    else:
+        try:
+            manager.stop()
+        except ServiceError as exc:
+            _print_service_error(exc)
+        console.print(f"[green]{manager.display_name} service stopped.[/]")
+
+    if _should_manage_kb(with_kb):
+        _stop_kb_sidecar()
 
 
 @service_cmd.command("restart")
 @_scope_option()
-def service_restart(scope: str) -> None:
+@_with_kb_option()
+def service_restart(scope: str, with_kb: bool) -> None:
     """Restart the service."""
     manager = _resolve_manager(scope)
-    try:
-        manager.restart()
-    except ServiceNotInstalledError as exc:
-        console.print(f"[yellow]{exc}[/]")
-        raise SystemExit(1)
-    except ServiceError as exc:
-        _print_service_error(exc)
-    url = resolve_server_url()
+    local_home = _use_workspace_local(manager)
+    if local_home is not None:
+        try:
+            _stop_local_server(local_home)
+            url = _start_local_server(local_home)
+        except ServiceError as exc:
+            _print_service_error(exc)
+    else:
+        try:
+            manager.restart()
+        except ServiceNotInstalledError as exc:
+            console.print(f"[yellow]{exc}[/]")
+            raise SystemExit(1)
+        except ServiceError as exc:
+            _print_service_error(exc)
+        url = resolve_server_url()
+
     if _wait_until_healthy(url):
         console.print(f"[green]Hebb Mind restarted[/] at {url}")
     else:
         console.print("[yellow]Restart issued but health check did not respond.[/]")
+
+    if _should_manage_kb(with_kb):
+        _stop_kb_sidecar()
+        _start_kb_sidecar()
 
 
 def _resolve_manager(scope: str) -> ServiceManager:

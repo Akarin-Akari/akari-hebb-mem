@@ -59,7 +59,7 @@ def test_get_manager_unsupported_platform_raises(monkeypatch: pytest.MonkeyPatch
 
 
 def test_launchd_install_writes_plist_and_bootstraps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    plist_path = tmp_path / "com.hebb.server.plist"
+    plist_path = tmp_path / "com.akari-hebb-mem.server.plist"
     monkeypatch.setattr(service_manager, "_launchd_path", lambda scope: plist_path)
     monkeypatch.setattr(service_manager, "_launchd_domain", lambda scope: "gui/501")
     monkeypatch.setattr(service_manager, "hebb_command", lambda: ["/usr/local/bin/hebb"])
@@ -93,7 +93,7 @@ def test_launchd_install_writes_plist_and_bootstraps(tmp_path: Path, monkeypatch
 
 
 def test_launchd_install_raises_when_bootstrap_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    plist_path = tmp_path / "com.hebb.server.plist"
+    plist_path = tmp_path / "com.akari-hebb-mem.server.plist"
     monkeypatch.setattr(service_manager, "_launchd_path", lambda scope: plist_path)
     monkeypatch.setattr(service_manager, "_launchd_domain", lambda scope: "gui/501")
     monkeypatch.setattr(service_manager, "hebb_command", lambda: ["/usr/local/bin/hebb"])
@@ -151,8 +151,8 @@ def test_systemd_user_install_writes_unit_and_enables(tmp_path: Path, monkeypatc
     assert "ExecStart=/usr/local/bin/hebb _serve" in text
     assert "WantedBy=default.target" in text
     assert any(call[1:] == ["daemon-reload"] for call in calls)
-    assert any(call[1:] == ["enable", "hebb"] for call in calls)
-    assert any(call[1:] == ["start", "hebb"] for call in calls)
+    assert any(call[1:] == ["enable", "akari-hebb-mem"] for call in calls)
+    assert any(call[1:] == ["start", "akari-hebb-mem"] for call in calls)
 
 
 def test_systemd_system_unit_includes_user_field(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -203,12 +203,12 @@ def test_windows_install_invokes_schtasks_with_xml(tmp_path: Path, monkeypatch: 
     assert "/XML" in create_call
     xml_path = Path(create_call[create_call.index("/XML") + 1])
     xml_text = xml_path.read_text(encoding="utf-16")
-    assert "HebbMind" in xml_text
+    assert "AkariHebbMem" in xml_text
     assert "LogonTrigger" in xml_text
     assert "RestartOnFailure" in xml_text
     assert "LeastPrivilege" in xml_text
     # Wrapper script must exist alongside the XML.
-    wrapper = Path(os.environ["LOCALAPPDATA"]) / "HebbMind" / "hebb-serve.cmd"
+    wrapper = Path(os.environ["LOCALAPPDATA"]) / "AkariHebbMem" / "hebb-serve.cmd"
     assert wrapper.exists()
     assert "_serve" in wrapper.read_text()
 

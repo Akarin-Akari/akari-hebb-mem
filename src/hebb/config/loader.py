@@ -34,8 +34,9 @@ def find_config_file(start_dir: Path | None = None) -> Path | None:
 
     Search order:
         1. Current directory and parents.
-        2. HEBB_HOME/hebb.json.
-        3. ~/.hebb/hebb.json.
+        2. ``HEBB_HOME/hebb.json`` (stops search when ``HEBB_HOME`` is set).
+        3. ``<AHM_HOME>/memory/hebb.json`` (stops search when ``AHM_HOME`` is set).
+        4. ``~/.akari-hebb-mem/memory/hebb.json``.
     """
     d = start_dir or Path.cwd()
     for parent in [d, *d.parents]:
@@ -43,14 +44,21 @@ def find_config_file(start_dir: Path | None = None) -> Path | None:
         if candidate.is_file():
             return candidate
 
-    env_home = os.environ.get("HEBB_HOME")
+    env_home = os.environ.get("HEBB_HOME", "").strip()
     if env_home:
         candidate = Path(env_home).expanduser() / "hebb.json"
         if candidate.is_file():
             return candidate
         return None
 
-    candidate = Path.home() / ".hebb" / "hebb.json"
+    ahm_home = os.environ.get("AHM_HOME", "").strip()
+    if ahm_home:
+        candidate = (Path(ahm_home).expanduser() / "memory" / "hebb.json").resolve()
+        if candidate.is_file():
+            return candidate
+        return None
+
+    candidate = Path.home() / ".akari-hebb-mem" / "memory" / "hebb.json"
     if candidate.is_file():
         return candidate
     return None

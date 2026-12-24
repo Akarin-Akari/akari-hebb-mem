@@ -29,12 +29,13 @@ def default_init_target() -> Path:
     """Return the default initialization target directory.
 
     Returns:
-        ``HEBB_HOME`` when set, otherwise ``~/.hebb``.
+        ``HEBB_HOME`` when set, else ``<AHM_HOME>/memory`` when ``AHM_HOME``
+        is set, otherwise ``~/.akari-hebb-mem/memory``.
     """
-    env_home = os.environ.get("HEBB_HOME")
+    env_home = os.environ.get("HEBB_HOME", "").strip()
     if env_home:
-        return Path(env_home).resolve()
-    return get_default_home()
+        return Path(env_home).expanduser().resolve()
+    return get_default_home().resolve()
 
 
 def initialize_workspace(target_dir: str | Path | None = None, force: bool = False) -> InitResult:

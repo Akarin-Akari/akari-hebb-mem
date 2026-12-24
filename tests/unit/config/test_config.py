@@ -14,7 +14,7 @@ class TestSettings:
         assert s.db_path == "hebb.db"
         assert s.kg_path == "knowledge_graph.json"
         assert s.embedding_dim == 384
-        assert s.port == 8321
+        assert s.port == 18321
         assert s.embedding_provider == "local"
         assert s.embedding_api_key is None
         assert s.embedding_base_url is None
@@ -165,10 +165,11 @@ class TestConfigLoader:
         assert find_config_file(empty_dir) == config_path
 
     def test_find_config_file_does_not_fall_back_when_hebb_home_is_set(self, tmp_path: Path, monkeypatch):
-        default_home = tmp_path / ".hebb"
-        default_home.mkdir()
+        default_home = tmp_path / ".akari-hebb-mem" / "memory"
+        default_home.mkdir(parents=True)
         (default_home / "hebb.json").write_text("{}")
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("AHM_HOME", raising=False)
         monkeypatch.setenv("HEBB_HOME", str(tmp_path / "empty_home"))
 
         empty_dir = tmp_path / "empty"
@@ -177,11 +178,12 @@ class TestConfigLoader:
         assert find_config_file(empty_dir) is None
 
     def test_find_config_file_uses_default_home(self, tmp_path: Path, monkeypatch):
-        default_home = tmp_path / ".hebb"
-        default_home.mkdir()
+        default_home = tmp_path / ".akari-hebb-mem" / "memory"
+        default_home.mkdir(parents=True)
         config_path = default_home / "hebb.json"
         config_path.write_text("{}")
         monkeypatch.delenv("HEBB_HOME", raising=False)
+        monkeypatch.delenv("AHM_HOME", raising=False)
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
         empty_dir = tmp_path / "empty"
@@ -191,9 +193,10 @@ class TestConfigLoader:
 
 
 class TestWorkspace:
-    def test_default_home(self):
+    def test_default_home(self, monkeypatch):
+        monkeypatch.delenv("AHM_HOME", raising=False)
         home = get_default_home()
-        assert home == Path.home() / ".hebb"
+        assert home == Path.home() / ".akari-hebb-mem" / "memory"
 
     def test_resolve_workspace_with_config_file(self, tmp_path: Path):
         config_path = tmp_path / "hebb.json"

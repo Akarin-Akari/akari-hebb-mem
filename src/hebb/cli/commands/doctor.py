@@ -12,6 +12,7 @@ import httpx
 from rich.console import Console
 from rich.table import Table
 
+from hebb.cli.commands.kb import probe_kb_status
 from hebb.config.loader import find_config_file, load_settings
 from hebb.config.settings import Settings
 from hebb.embedding.local import is_model_cached
@@ -33,6 +34,7 @@ def doctor_cmd() -> None:
     if settings is not None:
         _add_model_check(table, settings)
         _add_service_check(table, settings)
+    _add_kb_sidecar_check(table)
     _add_cli_check(table, "claude", ["claude", "mcp", "list"])
     _add_cli_check(table, "codex", ["codex", "mcp", "list"])
 
@@ -114,6 +116,19 @@ def _add_service_manager_check(table: Table, *, installed_expected: bool) -> Non
             table.add_row("Auto-start", "[WARN]", f"{label} installed but not running. Run: hebb service start")
     else:
         table.add_row("Auto-start", "[WARN]", f"{label}: not installed. Run: hebb service install")
+
+
+def _add_kb_sidecar_check(table: Table) -> None:
+    """Check Akari-Mem knowledge sidecar health and mode (read-only, never spawns)."""
+    info = probe_kb_status(timeout=1.0)
+    if info["running"]:
+        memories = info["total"] if info["total"] is not None else "?"
+        pending = info["pending"] if info["pending"] is not None else "?"
+        detail = f"{info['url']} (mode={info['mode']}, device={info['device']}, memories={memories}, pending={pending})"
+        table.add_row("Knowledge Sidecar", "[OK]", detail)
+    else:
+        detail = f"Not running at {info['url']} (mode={info['mode']}). Run: ahm kb start"
+        table.add_row("Knowledge Sidecar", "[WARN]", detail)
 
 
 def _add_cli_check(table: Table, name: str, command: list[str]) -> None:

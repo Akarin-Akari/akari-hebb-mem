@@ -10,6 +10,7 @@ from hebb.cli.commands.config import config_cmd
 from hebb.cli.commands.console import console_cmd
 from hebb.cli.commands.doctor import doctor_cmd
 from hebb.cli.commands.external_import import import_cmd
+from hebb.cli.commands.kb import kb_cmd
 from hebb.cli.commands.mcp_cmd import mcp_cmd
 from hebb.cli.commands.memory import memory_cmd
 from hebb.cli.commands.model import model_cmd
@@ -33,6 +34,7 @@ def main() -> None:
 main.add_command(setup_cmd, "setup")
 main.add_command(agent_sync_cmd)
 main.add_command(service_cmd, "service")
+main.add_command(kb_cmd, "kb")
 main.add_command(status_cmd, "status")
 main.add_command(console_cmd, "console")
 main.add_command(config_cmd, "config")
