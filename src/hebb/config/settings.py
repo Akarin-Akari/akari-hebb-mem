@@ -256,10 +256,12 @@ class Settings(BaseModel):
     # with enabled=false exempts that partition from the forgetting sweep.
     forgetting_overrides: dict[str, PartitionForgettingOverride] = Field(default_factory=dict)
 
-    # Retrieval weights
-    weight_recency: float = Field(default=1.0)
-    weight_importance: float = Field(default=1.0)
-    weight_relevance: float = Field(default=1.0)
+    # Retrieval weights — relevance-dominant (0.1 / 0.1 / 0.8) so aged memories
+    # whose recency decays toward 0 are not dropped before reranking or crowded
+    # out by newly written turns.
+    weight_recency: float = Field(default=0.1)
+    weight_importance: float = Field(default=0.1)
+    weight_relevance: float = Field(default=0.8)
 
     # Auto-upgrade
     auto_upgrade_mode: Literal["auto", "notify", "off"] = Field(

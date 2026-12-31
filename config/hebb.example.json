@@ -12,6 +12,9 @@
   "llm_model": "openai/mlx-community/Qwen3.5-9B-MLX-4bit",
   "llm_base_url": "http://127.0.0.1:18081/v1",
   "engineering_mode": "denylist",
+  "weight_recency": 0.1,
+  "weight_importance": 0.1,
+  "weight_relevance": 0.8,
   "consolidation_time": "18:00",
   "forget_interval_seconds": 1800
 }

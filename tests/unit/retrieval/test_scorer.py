@@ -64,6 +64,40 @@ class TestScoring:
         )
         assert score == 0.0
 
+    def test_default_settings_weights_preserve_180_day_old_memories(self):
+        from hebb.config.settings import Settings
+        from hebb.retrieval.searcher import _RECENCY_DECAY_FACTOR
+
+        settings = Settings()
+        assert settings.weight_recency == pytest.approx(0.1)
+        assert settings.weight_importance == pytest.approx(0.1)
+        assert settings.weight_relevance == pytest.approx(0.8)
+
+        now = datetime.now(timezone.utc)
+        old_recency = compute_recency_score(now - timedelta(days=180), now, _RECENCY_DECAY_FACTOR)
+        fresh_recency = compute_recency_score(now, now, _RECENCY_DECAY_FACTOR)
+
+        # A relevant 180-day-old memory must clear default recall_min_score (0.55)
+        # and outrank a weakly related brand-new memory.
+        old_relevant = compute_composite_score(
+            recency=old_recency,
+            importance=compute_importance_score(5.0),
+            relevance=0.70,
+            weight_recency=settings.weight_recency,
+            weight_importance=settings.weight_importance,
+            weight_relevance=settings.weight_relevance,
+        )
+        fresh_weak = compute_composite_score(
+            recency=fresh_recency,
+            importance=compute_importance_score(5.0),
+            relevance=0.30,
+            weight_recency=settings.weight_recency,
+            weight_importance=settings.weight_importance,
+            weight_relevance=settings.weight_relevance,
+        )
+        assert old_relevant >= settings.recall_min_score
+        assert old_relevant > fresh_weak
+
 
 class TestCosineSimilarity:
     def test_identical_vectors(self):
