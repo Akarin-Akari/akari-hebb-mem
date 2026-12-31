@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 import threading
@@ -529,8 +530,10 @@ async def test_search_router_merges_with_fair_quota_backfill_and_dedup(
 
 @pytest.mark.asyncio
 async def test_mcp_search_memory_forwards_include_knowledge_and_keeps_all_four_tools(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     tools = await mcp_server.mcp.list_tools()
     tool_by_name = {tool.name: tool for tool in tools}
     assert set(tool_by_name) == {"write_memory", "search_memory", "consolidate", "ingest_conversation"}
@@ -594,3 +597,41 @@ async def test_mcp_search_memory_forwards_include_knowledge_and_keeps_all_four_t
     }
     assert "[akari_mem] score=0.88 tags=[kb]" in rendered
     assert "Federated knowledge snippet" in rendered
+
+
+@pytest.mark.asyncio
+async def test_search_router_sequences_shared_sidecar_to_avoid_gpu_lock_starvation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Hebb delegates embedding/rerank to the sidecar, run Hebb search before /deep."""
+    order: list[str] = []
+
+    async def slow_hebb_search(_query: MemoryQuery) -> SearchResponse:
+        order.append("hebb_start")
+        await asyncio.sleep(0.03)
+        order.append("hebb_end")
+        return SearchResponse(results=[_make_hebb_result("hebb-1", "Hebb hit", score=0.90)], related=[])
+
+    searcher = AsyncMock()
+    searcher.search.side_effect = slow_hebb_search
+    store = AsyncMock()
+
+    def tracking_sidecar(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        order.append("sidecar_start")
+        return [_make_kb_candidate(1, "Sidecar hit", score=0.95)]
+
+    monkeypatch.setattr(search_router, "search_knowledge_sidecar", tracking_sidecar)
+
+    settings_shared = Settings(
+        embedding_provider="knowledge",
+        rerank_provider="knowledge",
+        federated_timeout_seconds=1.0,
+    )
+    resp = await search_router.search_memories(
+        query=MemoryQuery(query="shared sidecar", top_k=4, include_knowledge=True),
+        searcher=searcher,
+        settings=settings_shared,
+        store=store,
+    )
+    assert order == ["hebb_start", "hebb_end", "sidecar_start"]
+    assert {r.memory.id for r in resp.results} == {"hebb-1", "akari:1"}
