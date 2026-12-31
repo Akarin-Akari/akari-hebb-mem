@@ -78,6 +78,91 @@ def test_other_hosts(tmp_path):
     assert collect("antigravity", ag, tmp_path, tmp_path)[0]["path"] == "db.py"
 
 
+def test_antigravity_new_file_tools_and_generic_transcript(tmp_path):
+    from hebb.integrations.engineering import validate_events
+
+    # Explicit id + TOOL_RESULT with new Antigravity tool names and Path arg
+    explicit = [
+        dict(
+            type="PLANNER_RESPONSE",
+            tool_calls=[
+                dict(id="r1", name="read_file", args={"Path": str(tmp_path / "src/a.py")}),
+                dict(id="w1", name="write_file", args={"Path": str(tmp_path / "src/b.py")}),
+                dict(id="e1", name="edit_file", args={"Path": str(tmp_path / "src/a.py")}),
+            ],
+        ),
+        dict(type="TOOL_RESULT", tool_call_id="r1", content="TOKEN=sampleSecret"),
+        dict(type="TOOL_RESULT", tool_call_id="w1", content="ok"),
+        dict(type="TOOL_RESULT", tool_call_id="e1", content="ok"),
+    ]
+    explicit_events = collect("antigravity", explicit, tmp_path, tmp_path)
+    assert [(e["op"], e["path"], e["state"]) for e in explicit_events] == [
+        ("read", "src/a.py", "ok"),
+        ("write", "src/b.py", "ok"),
+        ("edit", "src/a.py", "ok"),
+    ]
+    assert "sampleSecret" not in json.dumps(explicit_events)
+    assert validate_events(explicit_events)
+
+    # Real Antigravity transcript.jsonl shape: id-less tool_calls paired with sequential GENERIC entries
+    # and JSON-encoded string values inside args (e.g. '"path/to/file"').
+    generic = [
+        dict(
+            type="PLANNER_RESPONSE",
+            tool_calls=[
+                dict(name="update_focus", args={"focus": json.dumps("reading")}),
+                dict(name="read_file", args={"Path": json.dumps(str(tmp_path / "db.py"))}),
+                dict(name="run_command", args={"CommandLine": json.dumps("pytest tests/test_db.py")}),
+            ],
+        ),
+        dict(type="GENERIC", status="DONE", content="OK"),
+        dict(type="GENERIC", status="DONE", content="TOKEN=sampleSecret\nModuleNotFoundError: No module named 'fake'"),
+        dict(
+            type="GENERIC",
+            status="DONE",
+            exit_code=1,
+            content="Command exited with code 1.\nModuleNotFoundError: No module named 'sqlite_vec'\n1 failed",
+        ),
+        dict(
+            type="PLANNER_RESPONSE",
+            tool_calls=[
+                dict(name="edit_file", args={"Path": json.dumps(str(tmp_path / "pyproject.toml"))}),
+                dict(name="write_file", args={"Path": json.dumps(str(tmp_path / "notes.py"))}),
+            ],
+        ),
+        dict(type="GENERIC", status="DONE", content="Applied 1 edit"),
+        dict(type="GENERIC", status="DONE", content="Wrote file"),
+        dict(
+            type="PLANNER_RESPONSE",
+            tool_calls=[dict(name="run_command", args={"CommandLine": json.dumps("pytest tests/test_db.py")})],
+        ),
+        dict(type="GENERIC", status="DONE", exit_code=0, content="Command exited with code 0.\n2 passed"),
+    ]
+    events = collect("antigravity", generic, tmp_path, tmp_path)
+    assert [(e["op"], e["state"]) for e in events] == [
+        ("read", "ok"),
+        ("test", "failed"),
+        ("edit", "ok"),
+        ("write", "ok"),
+        ("test", "ok"),
+    ]
+    assert events[0]["path"] == "db.py"
+    assert events[1]["module"] == "sqlite_vec"
+    assert events[2]["path"] == "pyproject.toml"
+    assert events[3]["path"] == "notes.py"
+    assert verification(events) == "passed"
+    assert "sampleSecret" not in json.dumps(events)
+    assert "fake" not in json.dumps(events)
+    assert validate_events(events)
+
+    # Failed GENERIC status marks edit as failed
+    failed_edit = [
+        dict(type="PLANNER_RESPONSE", tool_calls=[dict(name="edit_file", args={"Path": str(tmp_path / "db.py")})]),
+        dict(type="GENERIC", status="ERROR", content="Target not found"),
+    ]
+    assert collect("antigravity", failed_edit, tmp_path, tmp_path)[0]["state"] == "failed"
+
+
 def test_noise_and_secret_arguments(tmp_path):
     read = dict(type="tool_use", name="Read", input={"file_path": "src/db.py"})
     events = replay(

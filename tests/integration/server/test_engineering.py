@@ -307,3 +307,50 @@ def test_repository_filters_and_cross_workspace_capture(project, tmp_path, mode)
             assert not c.portal.call(q.process_one)
         items = c.get("/api/v1/memories").json()["items"]
         assert [m["metadata"]["engineering_project"] for m in items if m["source"] == "engineering"] == [project_key(b)]
+
+
+@pytest.mark.asyncio
+async def test_mcp_search_memory_returns_engineering_memories(project, tmp_path, monkeypatch):
+    from hebb.mcp import server as mcp_server
+
+    hook, other = project
+    config = tmp_path / "hebb.json"
+    cfg = json.loads(config.read_text())
+    del cfg["engineering_project"]
+    config.write_text(json.dumps(cfg))
+
+    async def respond(self, url, **kwargs):
+        return httpx.Response(
+            200, request=httpx.Request("POST", url), json={"choices": [{"message": {"content": '{"ids":[0,1,2,3]}'}}]}
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", respond)
+    with service(hook) as c:
+        stop.handle()
+        wait_memory(c)
+
+        class _BridgeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def post(self, url: str, *, json: dict):
+                path = url.split("http://127.0.0.1", 1)[-1]
+                return c.post(path, json=json)
+
+        monkeypatch.setattr(mcp_server, "_http_client", lambda timeout=60.0: _BridgeClient())
+        monkeypatch.setattr(mcp_server, "_base_url", lambda: "http://127.0.0.1")
+
+        monkeypatch.chdir(hook["cwd"])
+        in_repo = await mcp_server.search_memory("sqlite_vec database test failure", top_k=5)
+        assert "mem_engineering_pending" in in_repo
+        assert "sqlite_vec" in in_repo and "pyproject.toml" in in_repo
+
+        monkeypatch.chdir(other)
+        in_other = await mcp_server.search_memory("sqlite_vec database test failure", top_k=5)
+        assert "mem_engineering_pending" not in in_other
+
+        explicit = await mcp_server.search_memory("sqlite_vec database test failure", top_k=5, cwd=hook["cwd"])
+        assert "mem_engineering_pending" in explicit and "sqlite_vec" in explicit

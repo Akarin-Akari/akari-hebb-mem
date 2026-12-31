@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +16,13 @@ CaptureScope = tuple[RepositoryPolicy, Path]
 _FILES = {
     "Read": "read",
     "view_file": "read",
+    "read_file": "read",
     "Edit": "edit",
     "MultiEdit": "edit",
+    "edit_file": "edit",
     "Write": "write",
     "write_to_file": "write",
+    "write_file": "write",
     "replace_file_content": "edit",
     "multi_replace_file_content": "edit",
 }
@@ -71,7 +75,8 @@ def observe(host: str, records: list[Event], policy: RepositoryPolicy, cwd: Path
 
 
 def _blocks(host: str, records: list[Event]):
-    for item in records:
+    pending: deque[str] = deque()
+    for rec_idx, item in enumerate(records):
         kind = item.get("type")
         if host == "claude":
             blocks = item.get("message", {}).get("content", [])
@@ -90,11 +95,20 @@ def _blocks(host: str, records: list[Event]):
                 yield b.get("call_id"), b
         elif host == "antigravity":
             if kind == "PLANNER_RESPONSE":
-                for b in item.get("tool_calls") or []:
+                pending.clear()
+                for pos, b in enumerate(item.get("tool_calls") or []):
                     if isinstance(b, dict):
-                        yield b.get("id") or b.get("tool_call_id"), b
+                        explicit = b.get("id") or b.get("tool_call_id")
+                        if explicit:
+                            yield explicit, b
+                        else:
+                            key = f"ag:{rec_idx}:{pos}"
+                            pending.append(key)
+                            yield key, b
             elif kind == "TOOL_RESULT":
                 yield item.get("tool_call_id"), item
+            elif kind == "GENERIC" and pending:
+                yield pending.popleft(), item
 
 
 def _relative(value: str, root: Path, cwd: Path) -> str | None:
@@ -159,6 +173,17 @@ def _codex_exec(block: Event, result: Event) -> tuple[Event, Event]:
     return {"name": name, "arguments": args}, {"output": output}
 
 
+def _unwrap_str(value: Any) -> Any:
+    if isinstance(value, str) and len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            return value
+        if isinstance(decoded, str):
+            return decoded
+    return value
+
+
 def _actions(block: Event, scope: Path | RepositoryPolicy, cwd: Path) -> dict[Path, Event]:
     def target(path: Path) -> Path | None:
         return scope if isinstance(scope, Path) else scope.resolve(path)
@@ -182,19 +207,21 @@ def _actions(block: Event, scope: Path | RepositoryPolicy, cwd: Path) -> dict[Pa
             return {}
     if not isinstance(args, dict):
         return {}
-    directory = args.get("workdir") or args.get("cwd") or args.get("Cwd") or "."
+    directory = _unwrap_str(args.get("workdir") or args.get("cwd") or args.get("Cwd") or ".")
     if not isinstance(directory, str):
         return {}
     cwd = (cwd / directory).resolve()
     if name in _FILES:
-        value = args.get("file_path") or args.get("AbsolutePath") or args.get("TargetFile")
+        value = _unwrap_str(
+            args.get("file_path") or args.get("AbsolutePath") or args.get("TargetFile") or args.get("Path")
+        )
         if isinstance(value, str) and value and (root := target(cwd / value)):
             if path := _relative(value, root, cwd):
                 return {root: {"op": _FILES[name], "path": path}}
         return {}
     if name not in ("Bash", "exec_command", "shell_command", "run_command", "shell"):
         return {}
-    cmd = args.get("cmd") or args.get("command") or args.get("CommandLine")
+    cmd = _unwrap_str(args.get("cmd") or args.get("command") or args.get("CommandLine"))
     if isinstance(cmd, list):
         cmd = cmd[-1] if len(cmd) == 3 and cmd[1] in ("-c", "-lc") else " ".join(cmd)
     if not isinstance(cmd, str):
@@ -236,13 +263,18 @@ def _outcome(block: Event, op: str) -> Event:
         code = output.get("metadata", {}).get("exit_code", output.get("exit_code", code))
         output = output.get("output", "")
     text = str(output)
-    if op == "read" and block.get("is_error") is not True:
+    status_failed = block.get("type") == "GENERIC" and str(block.get("status") or "").upper() in (
+        "ERROR",
+        "FAILED",
+        "CANCELED",
+    )
+    if op == "read" and block.get("is_error") is not True and not status_failed:
         # A file body can itself contain test logs, source, and credentials.
         text = ""
     if len(text) > 50000:
         text = text[:2000] + "\n" + text[-48000:]
     event: Event = {}
-    match = re.search(r"(?im)^(?:Process exited with code |Exit code:? )(-?\d{1,6})\s*$", text)
+    match = re.search(r"(?im)^(?:(?:Process|Command) exited with code |Exit code:? )(-?\d{1,6})\.?\s*$", text)
     if match:
         code = int(match[1])
     if type(code) is int:
@@ -255,9 +287,20 @@ def _outcome(block: Event, op: str) -> Event:
             event["module"] = module[1]
     for count, label in re.findall(r"\b(\d{1,7}) (passed|failed|errors?)\b", text):
         event["error_count" if label.startswith("error") else label] = int(count)
-    failed = block.get("is_error") is True or code or error or event.get("failed") or event.get("error_count")
+    failed = (
+        block.get("is_error") is True
+        or status_failed
+        or code
+        or error
+        or event.get("failed")
+        or event.get("error_count")
+    )
     success = code == 0 or block.get("is_error") is False or event.get("passed")
-    if block.get("type") == "tool_result" and block.get("content") and op in ("read", "edit", "write"):
+    if (
+        block.get("type") in ("tool_result", "TOOL_RESULT", "GENERIC")
+        and block.get("content")
+        and op in ("read", "edit", "write")
+    ):
         success = True
     event["state"] = "failed" if failed else "ok" if success else "unknown"
     return event
@@ -290,7 +333,8 @@ def _grouped(host: str, records: list[Event], scope: Path | RepositoryPolicy, cw
                 continue
             bucket = (
                 results
-                if b.get("type") in ("tool_result", "TOOL_RESULT", "function_call_output", "custom_tool_call_output")
+                if b.get("type")
+                in ("tool_result", "TOOL_RESULT", "GENERIC", "function_call_output", "custom_tool_call_output")
                 else calls
             )
             if key in bucket:
