@@ -17,10 +17,13 @@ from hebb.utils.stdio_guard import capture_stdout, restore_stdout
 capture_stdout()
 # -----------------------------------------------------------------
 
+import os  # noqa: E402
+
 import httpx  # noqa: E402
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
 from hebb.integrations._project import detect_project_name  # noqa: E402
+from hebb.integrations.engineering import scope  # noqa: E402
 from hebb.utils.service import ensure_service_running, resolve_base_url  # noqa: E402
 
 mcp = FastMCP(
@@ -97,31 +100,42 @@ async def search_memory(
     query: str,
     top_k: int = 5,
     include_knowledge: bool = False,
+    cwd: str | None = None,
 ) -> str:
     """Search for related memories using hybrid retrieval.
 
     Combines vector similarity, keyword matching, and knowledge graph
-    traversal to find the most relevant memories.
+    traversal to find the most relevant memories. When invoked inside an
+    eligible Git repository (or given ``cwd``), also searches
+    repository-scoped engineering memories.
 
     Args:
         query: Natural language search query.
         top_k: Maximum number of results to return (1-100, default 5).
         include_knowledge: Also search the akari_mem knowledge sidecar and
             merge results with Hebb memories (default False).
+        cwd: Optional absolute path inside a Git repository to scope
+             engineering memory recall. Defaults to the current working directory.
     """
     from hebb.retrieval.query_sanitizer import sanitize_query
 
     query = sanitize_query(query)
+    try:
+        resolved_cwd = cwd or os.getcwd()
+    except OSError:
+        resolved_cwd = None
+    payload: dict[str, object] = {
+        "query": query,
+        "top_k": top_k,
+        "strict_recall": True,
+        "include_knowledge": include_knowledge,
+        **scope(resolved_cwd),
+    }
 
     async with _http_client(timeout=60.0) as client:
         resp = await client.post(
             f"{_base_url()}/api/v1/search",
-            json={
-                "query": query,
-                "top_k": top_k,
-                "strict_recall": True,
-                "include_knowledge": include_knowledge,
-            },
+            json=payload,
         )
         resp.raise_for_status()
         data = resp.json()
