@@ -19,7 +19,7 @@ import sqlite3
 import threading
 import weakref
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from typing import Any
 
@@ -378,6 +378,7 @@ class MemoryStore:
         tags: str | None = None,
         projects: Sequence[str] | None = None,
         exclude_projects: Sequence[str] | None = None,
+        inference_lock: threading.Lock | None = None,
     ) -> list[dict[str, Any]]:
         """
         Hybrid search: vector + FTS5 keyword, merged via RRF.
@@ -432,7 +433,8 @@ class MemoryStore:
         # ── Stage 1a: Vector recall ────────────────────────
         vector_results: list[dict[str, Any]] = []
         if self._reader().execute("SELECT 1 FROM memories LIMIT 1").fetchone():
-            query_vec = self._provider.embed([query])[0]
+            with inference_lock if inference_lock is not None else nullcontext():
+                query_vec = self._provider.embed([query])[0]
             query_kwargs: dict[str, Any] = {
                 "query_embeddings": [query_vec],
                 "n_results": fetch_k * 2,
@@ -502,9 +504,13 @@ class MemoryStore:
         merged = self._rrf_fusion(vector_results, keyword_results, k=60)
 
         # ── Stage 3: Rerank (if enabled, graceful RRF fallback) ─
+        # Cap rerank pool to fetch_k (25 on MPS/CUDA, 15 on CPU) instead of the
+        # full 2*fetch_k RRF union so cross-encoder latency stays bounded.
         if self._reranker and merged:
             try:
-                merged = self._reranker.rerank(query, merged, top_k=limit)
+                rerank_pool = merged[:fetch_k]
+                with inference_lock if inference_lock is not None else nullcontext():
+                    merged = self._reranker.rerank(query, rerank_pool, top_k=limit)
             except Exception:
                 logger.exception("Reranker unavailable; retaining RRF order")
             logger.debug(f"Reranked → {len(merged)} results")

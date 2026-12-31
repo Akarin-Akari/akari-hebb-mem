@@ -1018,3 +1018,95 @@ def test_rebuild_vectors_reindexes_all_and_serializes_with_flush_index(tmp_path:
     conn = sqlite3.connect(store.db_path)
     assert conn.execute("SELECT id, revision FROM pending").fetchall() == []
     conn.close()
+
+
+def test_deep_search_caps_rerank_pool_to_fetch_k_and_uses_fine_grained_inference_lock(
+    tmp_path: Path,
+) -> None:
+    emb = FakeEmbeddingProvider()
+    mps_spy = DeviceSpyReranker("mps")
+    store = MemoryStore(data_dir=str(tmp_path), embedding_provider=emb, reranker=mps_spy)
+
+    # Create 40 docs so vector (25) + keyword (25) would exceed fetch_k=25 if uncapped.
+    for i in range(40):
+        store.save(f"Doc {i}", f"quantum alpha beta item {i}", project="p1")
+
+    lock = threading.Lock()
+    lock_states: dict[str, bool] = {}
+
+    orig_embed = emb.embed
+    orig_kw = store._keyword_search_safe
+    orig_rerank = mps_spy.rerank
+
+    def checked_embed(texts: list[str]) -> list[list[float]]:
+        lock_states["embed"] = lock.locked()
+        return orig_embed(texts)
+
+    def checked_kw(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        lock_states["keyword"] = lock.locked()
+        return orig_kw(*args, **kwargs)
+
+    def checked_rerank(query: str, docs: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
+        lock_states["rerank"] = lock.locked()
+        return orig_rerank(query, docs, top_k=top_k)
+
+    emb.embed = checked_embed  # type: ignore[method-assign]
+    store._keyword_search_safe = checked_kw  # type: ignore[method-assign]
+    mps_spy.rerank = checked_rerank  # type: ignore[method-assign]
+
+    hits = store.deep_search("quantum alpha beta", limit=5, inference_lock=lock)
+    assert len(hits) == 5
+    # Rerank pool is capped at fetch_k (25 on MPS) instead of 2*fetch_k (up to 40-50).
+    assert mps_spy.seen_counts[-1] == 25
+    # Inference lock is held ONLY during model inference, not during SQLite/FTS5 I/O.
+    assert lock_states == {"embed": True, "keyword": False, "rerank": True}
+
+
+def test_background_warmup_eager_loads_and_primes_local_embedding_and_reranker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+
+    class WarmupEmbeddingProvider(FakeEmbeddingProvider):
+        def _load(self) -> None:
+            events.append("emb._load")
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            events.append(f"emb.embed:{texts}")
+            return super().embed(texts)
+
+    class WarmupReranker:
+        model_name = "test/warmup-reranker"
+
+        def _load(self) -> None:
+            events.append("rnk._load")
+
+        def score_texts(self, query: str, texts: list[str]) -> list[float]:
+            events.append(f"rnk.score_texts:{query}:{texts}")
+            return [0.5 for _ in texts]
+
+        def rerank(self, query: str, documents: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
+            return documents[:top_k]
+
+    emb = WarmupEmbeddingProvider()
+    rnk = WarmupReranker()
+
+    monkeypatch.setattr(api_server, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(api_server, "DB_PATH", str(tmp_path / "akari-mem.db"))
+    monkeypatch.setattr(api_server, "_store", None)
+    monkeypatch.setattr(api_server, "_warmup_state", "idle")
+    monkeypatch.setattr(api_server, "_warmup_error", "")
+    monkeypatch.setattr(api_server.time, "sleep", lambda _s: None)
+    monkeypatch.setattr("akari_mem.embeddings.create_provider", lambda _cfg: emb)
+    monkeypatch.setattr("akari_mem.rerank.create_reranker", lambda _cfg: rnk)
+
+    api_server._background_warmup()
+
+    assert api_server._warmup_state == "ready"
+    assert "emb._load" in events
+    assert "emb.embed:['warmup']" in events
+    assert "rnk._load" in events
+    assert "rnk.score_texts:warmup:['warmup']" in events
+    assert events.index("emb._load") < events.index("emb.embed:['warmup']")
+    assert events.index("rnk._load") < events.index("rnk.score_texts:warmup:['warmup']")

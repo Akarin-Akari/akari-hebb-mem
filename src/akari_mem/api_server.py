@@ -261,6 +261,7 @@ class IdleUnloadManager:
         self.idle_timeout = idle_timeout_seconds
         self.check_interval = check_interval
         self._last_activity = 0.0
+        self._in_flight = 0
         self._lock = threading.Lock()
         self._targets: list[tuple[str, Any]] = []
         self._stop = threading.Event()
@@ -272,6 +273,16 @@ class IdleUnloadManager:
 
     def touch(self) -> None:
         with self._lock:
+            self._last_activity = time.monotonic()
+
+    def begin_request(self) -> None:
+        with self._lock:
+            self._in_flight += 1
+            self._last_activity = time.monotonic()
+
+    def end_request(self) -> None:
+        with self._lock:
+            self._in_flight = max(0, self._in_flight - 1)
             self._last_activity = time.monotonic()
 
     def start(self) -> None:
@@ -287,6 +298,8 @@ class IdleUnloadManager:
         if not self.enabled:
             return
         with self._lock:
+            if self._in_flight > 0:
+                return
             last = self._last_activity
         if last == 0.0:
             return
@@ -299,20 +312,19 @@ class IdleUnloadManager:
                 if p is None:
                     continue
                 if hasattr(p, "is_loaded") and p.is_loaded():
-                    # Serialize unload with active deep_search / embed calls and
-                    # re-check _last_activity after acquiring _deep_search_lock.
+                    # Serialize unload with active inference and re-check both
+                    # in-flight count and _last_activity after acquiring _deep_search_lock.
                     with _deep_search_lock:
                         with self._lock:
-                            current_last = self._last_activity
-                        if current_last != last:
-                            continue
+                            if self._in_flight > 0 or self._last_activity != last:
+                                continue
                         if hasattr(p, "is_loaded") and p.is_loaded():
                             logger.info(f"[idle-unload] {name} idle for {idle_for:.0f}s, unloading")
                             p.unload()
             except Exception as e:
                 logger.warning(f"[idle-unload] failed to unload {name}: {e}")
         with self._lock:
-            if self._last_activity == last:
+            if self._in_flight == 0 and self._last_activity == last:
                 self._last_activity = 0.0
 
     def _loop(self) -> None:
@@ -408,17 +420,32 @@ def _background_warmup() -> None:
         _warmup_log("Step 1: create_provider...")
         p = create_provider(config.get("embedding", {}))
         _warmup_log(f"Step 1 done: {type(p).__name__}")
+        # Step 1.5 — eager-load & prime local/ONNX embedding provider so the
+        # first POST /embed from Hebb does not pay cold-load + MPS kernel compilation.
+        try:
+            _emb_load_fn = getattr(p, "_load", None)
+            if callable(_emb_load_fn):
+                _warmup_log(f"Step 1.5: eager-load & prime {type(p).__name__}...")
+                _emb_load_fn()
+                p.embed(["warmup"])
+                _warmup_log(f"Step 1.5 done: {type(p).__name__} loaded and primed")
+            else:
+                _warmup_log(f"Step 1.5 SKIP: {type(p).__name__} has no _load() — skipping eager prime")
+        except Exception as _emb_eager_err:
+            _warmup_log(f"Step 1.5 FAILED (continuing with lazy init fallback): {_emb_eager_err}")
         _warmup_log("Step 2: create_reranker...")
         r = create_reranker(config.get("rerank", {}))
         _warmup_log(f"Step 2 done: {type(r).__name__}")
-        # Step 2.5 — eager-load reranker ONNX session so the first /deep call
-        # does NOT pay the ~3s lazy-init penalty.
+        # Step 2.5 — eager-load & prime local/ONNX reranker session so the first
+        # /deep or /rerank call does NOT pay lazy-init + MPS shader compile penalty.
         try:
             _eager_load_fn = getattr(r, "_load", None)
             if callable(_eager_load_fn):
-                _warmup_log("Step 2.5: eager-load reranker ONNX session...")
+                _warmup_log(f"Step 2.5: eager-load & prime {type(r).__name__}...")
                 _eager_load_fn()
-                _warmup_log("Step 2.5 done: reranker ONNX session loaded")
+                if hasattr(r, "score_texts"):
+                    r.score_texts("warmup", ["warmup"])
+                _warmup_log(f"Step 2.5 done: {type(r).__name__} loaded and primed")
             else:
                 _warmup_log(f"Step 2.5 SKIP: {type(r).__name__} has no _load() — nothing to eager-load")
         except Exception as _eager_err:
@@ -843,15 +870,18 @@ def _parse_str_list_param(qs: dict[str, list[str]], name: str) -> list[str] | No
 class AkariMemHandler(BaseHTTPRequestHandler):
     def _json(self, data: Any, status: int = 200, *, search_mode: str | None = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        if search_mode:
-            self.send_header("X-AHM-Search-Mode", search_mode)
-            if search_mode == "fts-fallback":
-                self.send_header("X-AHM-Degraded", "vector-unavailable")
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            if search_mode:
+                self.send_header("X-AHM-Search-Mode", search_mode)
+                if search_mode == "fts-fallback":
+                    self.send_header("X-AHM-Degraded", "vector-unavailable")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            logger.debug("Client disconnected before response completed (%s)", self.path)
 
     def parse_request(self) -> bool:
         if not super().parse_request():
@@ -947,39 +977,40 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                 except (ValueError, json.JSONDecodeError):
                     self._json({"error": "invalid project filter"}, 400)
                     return
-                # 串行化深度搜索 (一次只一个推理, 防爆 VRAM)
-                with _deep_search_lock:
+                # 仅在模型推理阶段持有 _deep_search_lock（embed / rerank），
+                # 同时通过 _unload_mgr.begin_request/end_request 防止整个检索期间被空闲卸载。
+                try:
                     try:
-                        try:
-                            _unload_mgr.touch()
-                        except Exception:
-                            pass
-                        try:
-                            results = get_store().deep_search(
-                                q,
-                                limit,
-                                project=project,
-                                tags=tags,
-                                projects=projects,
-                                exclude_projects=exclude_projects,
-                            )
-                            mode = "hybrid"
-                        except Exception:
-                            logger.exception("Vector search unavailable, falling back to FTS")
-                            results = _quick_search(
-                                q,
-                                limit,
-                                project=project,
-                                tags=tags,
-                                projects=projects,
-                                exclude_projects=exclude_projects,
-                            )
-                            mode = "fts-fallback"
-                    finally:
-                        try:
-                            _unload_mgr.touch()
-                        except Exception:
-                            pass
+                        _unload_mgr.begin_request()
+                    except Exception:
+                        pass
+                    try:
+                        results = get_store().deep_search(
+                            q,
+                            limit,
+                            project=project,
+                            tags=tags,
+                            projects=projects,
+                            exclude_projects=exclude_projects,
+                            inference_lock=_deep_search_lock,
+                        )
+                        mode = "hybrid"
+                    except Exception:
+                        logger.exception("Vector search unavailable, falling back to FTS")
+                        results = _quick_search(
+                            q,
+                            limit,
+                            project=project,
+                            tags=tags,
+                            projects=projects,
+                            exclude_projects=exclude_projects,
+                        )
+                        mode = "fts-fallback"
+                finally:
+                    try:
+                        _unload_mgr.end_request()
+                    except Exception:
+                        pass
                 self._json(results, search_mode=mode)
 
             elif path == "/memory":
@@ -1043,7 +1074,7 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                 with _deep_search_lock:
                     try:
                         try:
-                            _unload_mgr.touch()
+                            _unload_mgr.begin_request()
                         except Exception:
                             pass
                         store = get_store()
@@ -1057,7 +1088,7 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                             vectors = store._provider.embed(body["texts"])
                     finally:
                         try:
-                            _unload_mgr.touch()
+                            _unload_mgr.end_request()
                         except Exception:
                             pass
                 if mismatch_error is not None:
@@ -1086,7 +1117,7 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                 with _deep_search_lock:
                     try:
                         try:
-                            _unload_mgr.touch()
+                            _unload_mgr.begin_request()
                         except Exception:
                             pass
                         store = get_store()
@@ -1110,7 +1141,7 @@ class AkariMemHandler(BaseHTTPRequestHandler):
                                         rerank_scores[int(item["_idx"])] = float(item.get("rerank_score", 0.0))
                     finally:
                         try:
-                            _unload_mgr.touch()
+                            _unload_mgr.end_request()
                         except Exception:
                             pass
                 if unavailable:

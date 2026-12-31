@@ -231,15 +231,31 @@ async def search_memories(
     t0 = time.perf_counter()
     if query.include_knowledge:
         timeout = float(settings.federated_timeout_seconds)
-        response, kb_raw = await asyncio.gather(
-            searcher.search(query),
-            _search_sidecar_async(
+        shares_sidecar = (
+            settings.embedding_provider == "knowledge"
+            or (settings.rerank_enabled and settings.rerank_provider == "knowledge")
+        )
+        if shares_sidecar:
+            # When Hebb delegates embedding/rerank to the same akari_mem sidecar GPU,
+            # run Hebb search first so the sidecar's /deep HTTP timeout budget is not
+            # consumed waiting in the sidecar's inference lock behind Hebb's own call.
+            response = await searcher.search(query)
+            kb_raw = await _search_sidecar_async(
                 query.query,
                 settings=settings,
                 limit=query.top_k,
                 timeout=timeout,
-            ),
-        )
+            )
+        else:
+            response, kb_raw = await asyncio.gather(
+                searcher.search(query),
+                _search_sidecar_async(
+                    query.query,
+                    settings=settings,
+                    limit=query.top_k,
+                    timeout=timeout,
+                ),
+            )
         if kb_raw:
             kb_floor = query.final_min_score if query.strict_recall else max(query.final_min_score, query.min_score)
             response = _merge_sidecar_results(response, kb_raw, top_k=query.top_k, min_score=kb_floor)

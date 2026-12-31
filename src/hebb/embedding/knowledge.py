@@ -53,7 +53,7 @@ class KnowledgeEmbedder(EmbeddingProvider):
         self,
         settings: Settings,
         *,
-        query_timeout: float = 1.0,
+        query_timeout: float = 1.5,
         batch_timeout: float = 30.0,
     ) -> None:
         """Initialize the knowledge sidecar embedder from settings.
