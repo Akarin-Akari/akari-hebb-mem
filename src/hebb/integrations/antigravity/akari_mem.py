@@ -61,7 +61,7 @@ def search_akari_mem(
     query: str,
     *,
     limit: int = 3,
-    http_timeout: float = 2.0,
+    http_timeout: float = 8.0,
     hebb_url: str | None = None,
     cwd: str | Path | None = None,
 ) -> list[dict[str, Any]]:

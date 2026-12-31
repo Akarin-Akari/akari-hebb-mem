@@ -75,7 +75,7 @@ class Settings(BaseModel):
         description="Knowledge-base project labels explicitly excluded from federated recall",
     )
     federated_timeout_seconds: float = Field(
-        default=2.5,
+        default=8.0,
         description="Shared deadline in seconds for concurrent Hebb and sidecar federated recall",
     )
     embedding_api_key: str | None = Field(

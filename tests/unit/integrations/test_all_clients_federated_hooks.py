@@ -416,8 +416,16 @@ def test_claude_code_hebb_offline_sidecar_resilience(
 
     monkeypatch.setattr(cc_recall, "get_client", _boom)
 
-    # SessionStart survives Hebb failure
+    # Under default strict recall_final_min_score (0.40), degraded SQLite FTS5 fallback
+    # hits (base score 0.35) must NOT bypass the relevance gate as false positives.
     monkeypatch.setattr(cc_recall, "read_hook_input", lambda: {"session_id": "s1", "cwd": str(tmp_path)})
+    cc_recall.handle()
+    assert capsys.readouterr().out == ""
+
+    # When recall_final_min_score is explicitly relaxed below the SQLite fallback floor,
+    # SessionStart & single-char CJK UserPromptSubmit still survive Hebb failure via SQLite.
+    (tmp_path / "hebb.json").write_text(json.dumps({"recall_final_min_score": 0.30}), encoding="utf-8")
+
     cc_recall.handle()
     out_ss = capsys.readouterr().out
     assert '<cross-session-memory source="hebb" count="1">' in out_ss
@@ -787,7 +795,7 @@ def test_engineering_denylist_and_cwd_propagate_through_all_client_hooks(
     hebb_home = tmp_path / "hebb-home"
     hebb_home.mkdir()
     (hebb_home / "hebb.json").write_text(
-        json.dumps({"engineering_denylist": [str(denied_parent)]}),
+        json.dumps({"engineering_denylist": [str(denied_parent)], "recall_final_min_score": 0.30}),
         encoding="utf-8",
     )
 
@@ -1176,11 +1184,11 @@ def test_create_default_config_and_save_settings_preserve_hook_budgets_and_sessi
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Default hebb.json from create_default_config()/save_settings() must not collapse budgets to 2.5s or break auto-start."""
+    """Default hebb.json from create_default_config()/save_settings() must not collapse budgets to 8.0s or break auto-start."""
     cfg_path = tmp_path / "hebb.json"
     create_default_config(cfg_path)
     dumped = json.loads(cfg_path.read_text(encoding="utf-8"))
-    assert dumped["federated_timeout_seconds"] == 2.5
+    assert dumped["federated_timeout_seconds"] == 8.0
 
     monkeypatch.setenv("HEBB_HOME", str(tmp_path))
     monkeypatch.setenv("HEBB_AKARI_MEM_ENABLED", "1")

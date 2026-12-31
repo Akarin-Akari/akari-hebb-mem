@@ -59,7 +59,7 @@ def _create_tokenized_kb_db(db_path: Path, rows: list[tuple[int, str, str, str, 
 def test_settings_federated_defaults() -> None:
     settings = Settings()
     assert settings.excluded_knowledge_projects == []
-    assert settings.federated_timeout_seconds == 2.5
+    assert settings.federated_timeout_seconds == 8.0
 
 
 def test_personal_projects_remain_visible_while_explicit_exclusions_are_filtered(tmp_path: Path) -> None:
@@ -229,14 +229,14 @@ def test_search_knowledge_sidecar_http_happy_path_and_query_params(tmp_path: Pat
             settings=settings,
             limit=5,
             exclude_projects=("secret-a", "secret-b"),
-            timeout=5.0,
+            timeout=12.0,
         )
 
     mock_cls.assert_called_once_with(trust_env=False)
     fake_client.get.assert_called_once_with(
         "http://127.0.0.1:37801/deep",
         params={"q": "direct search", "limit": 5, "exclude_projects": "secret-a,secret-b"},
-        timeout=2.0,
+        timeout=8.0,
     )
     # LocalReranker / APIReranker emit post-sigmoid [0, 1] probabilities — must NOT be double-sigmoided.
     assert hits == [
@@ -325,6 +325,10 @@ def test_search_knowledge_sidecar_falls_back_to_readonly_sqlite(tmp_path: Path, 
     assert "akari:9" in ids
     assert "akari:8" not in ids
     assert all(h["source"] == "akari_mem" for h in hits)
+    # SQLite FTS5 fallback must score strictly below strict recall floors (0.40 / 0.55)
+    # so degraded keyword matches never bypass relevance gates as false positives.
+    assert [h["score"] for h in hits] == [pytest.approx(0.35), pytest.approx(0.34)]
+    assert all(h["score"] < 0.40 for h in hits)
     assert not list(tmp_path.rglob("*.npz"))
 
 
@@ -609,10 +613,10 @@ def test_normalize_akari_record_score_normalization_and_edge_cases() -> None:
         fallback_to_default = normalize_akari_record({"id": 16, "text": "x", "rerank_score": bad}, default_score=0.58)
         assert fallback_to_default["score"] == 0.58
 
-    # Missing score uses clamped default_score; non-finite default_score falls back to 0.60.
-    assert normalize_akari_record({"id": 17, "text": "x"})["score"] == 0.60
+    # Missing score uses clamped default_score; non-finite default_score falls back to 0.35.
+    assert normalize_akari_record({"id": 17, "text": "x"})["score"] == 0.35
     assert normalize_akari_record({"id": 18, "text": "x"}, default_score=1.5)["score"] == 1.0
-    assert normalize_akari_record({"id": 19, "text": "x"}, default_score=float("nan"))["score"] == 0.60
+    assert normalize_akari_record({"id": 19, "text": "x"}, default_score=float("nan"))["score"] == 0.35
 
 
 def test_search_knowledge_sidecar_http_client_side_exclude_post_filtering(tmp_path: Path) -> None:

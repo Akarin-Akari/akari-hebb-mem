@@ -25,8 +25,9 @@ logger = logging.getLogger(__name__)
 
 _WORD_CHAR_RE = re.compile(r"\w", re.UNICODE)
 _MAX_DENYLIST_DIR_SCAN = 512
-_HTTP_TIMEOUT_CAP_SECONDS = 2.0
-_DEFAULT_SQLITE_BASE_SCORE = 0.65
+_HTTP_TIMEOUT_CAP_SECONDS = 8.0
+_DEFAULT_SQLITE_BASE_SCORE = 0.35
+_SQLITE_MIN_SCORE = 0.20
 _SQLITE_RANK_STEP = 0.01
 # Theoretical maximum for 2-list RRF with k=60 (MemoryStore._rrf_fusion): 1/61 + 1/61.
 _RRF_MAX_SCORE = 2.0 / 61.0
@@ -86,7 +87,7 @@ def _normalize_akari_score(
         return _clamp01(numeric)
     if _is_finite_number(default_score):
         return _clamp01(float(default_score))
-    return 0.60
+    return _DEFAULT_SQLITE_BASE_SCORE
 
 
 def _batch_has_raw_rerank_logits(rows: Sequence[dict[str, Any]]) -> bool:
@@ -261,7 +262,7 @@ def _parse_tags(raw_tags: Any) -> list[str]:
 def normalize_akari_record(
     row: dict[str, Any],
     *,
-    default_score: float = 0.60,
+    default_score: float = _DEFAULT_SQLITE_BASE_SCORE,
     is_logit: bool = False,
 ) -> dict[str, Any]:
     """Normalize a raw ``akari_mem`` search hit into a Hebb federated candidate dict.
@@ -417,12 +418,12 @@ def search_knowledge_sidecar(
     settings: Settings,
     limit: int = 5,
     exclude_projects: Sequence[str] = (),
-    timeout: float = 2.5,
+    timeout: float = 8.0,
 ) -> list[dict[str, Any]]:
     """Search the ``akari_mem`` knowledge sidecar directly with read-only SQLite fallback.
 
     Primary path issues ``GET {akari_mem_url}/deep`` with ``trust_env=False`` and a
-    capped timeout (``min(timeout, 2.0)``) without ever spawning a daemon. Any HTTP,
+    capped timeout (``min(timeout, 8.0)``) without ever spawning a daemon. Any HTTP,
     timeout, non-200, or JSON error immediately falls back to local read-only SQLite
     FTS5 search tokenized with :func:`akari_mem.tokenizer.tokenize_for_fts`.
 
@@ -432,7 +433,7 @@ def search_knowledge_sidecar(
             ``akari_mem_db_path``.
         limit: Maximum number of normalized candidates to return.
         exclude_projects: Project labels/keys to exclude (case-insensitive exact match).
-        timeout: Caller timeout budget in seconds (HTTP requests are capped at 2.0s).
+        timeout: Caller timeout budget in seconds (HTTP requests are capped at 8.0s).
 
     Returns:
         List of normalized Hebb candidate dictionaries.
@@ -464,7 +465,7 @@ def search_knowledge_sidecar(
         project = str(row.get("project") or "").strip()
         if project and project.lower() in excluded_lower:
             continue
-        fallback_score = round(max(0.50, _DEFAULT_SQLITE_BASE_SCORE - _SQLITE_RANK_STEP * idx), 4)
+        fallback_score = round(max(_SQLITE_MIN_SCORE, _DEFAULT_SQLITE_BASE_SCORE - _SQLITE_RANK_STEP * idx), 4)
         candidates.append(normalize_akari_record(row, default_score=fallback_score, is_logit=batch_is_logit))
         if len(candidates) >= limit:
             break
